@@ -2,4 +2,4 @@
 e34155f293a18a67a51a6e579a638014e45f419fb4210a9f792132bd4e20d458  astrbot_plugin_sky_free-v0.2.0.zip
 53a6d5e9975ff21e95083d093e4d45c9750fb3e782e6b77871dcfd4a7e661304  astrbot_plugin_sky_free-v0.2.1.zip
 c5eec22467e1283ec62088ee9e8d226285347aea1913f5821255cf65d773c75b  astrbot_plugin_sky_free-v0.2.2.zip
-82c151439c54cf2e54fff121c248a943acfb9e35e84264f9fdafb1d9d9de395e  astrbot_plugin_sky_free-v0.2.3-beta.zip
+88b5e7725cb28ea576628bf8b9a2368efa9ec859bac625594bb3088bf7ceacda  astrbot_plugin_sky_free-v0.2.3-beta.zip

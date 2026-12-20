@@ -6,6 +6,7 @@ import os
 import tempfile
 from typing import Any
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
@@ -61,7 +62,7 @@ class SkyFreePlugin(Star):
             yield event.plain_result(f"❌ {exc}")
             return
         except Exception as exc:  # noqa: BLE001 - 不让单个查询拖垮插件
-            self.logger.error("光遇功能查询异常：%s", type(exc).__name__)
+            logger.error("光遇功能查询异常：%s", type(exc).__name__)
             yield event.plain_result("❌ 查询失败，请稍后重试。")
             return
 
@@ -86,7 +87,7 @@ class SkyFreePlugin(Star):
             owned_path, path = path, None
             replies.append(event.image_result(owned_path))
         except OSError:
-            self.logger.warning("光遇图片写入临时文件失败。")
+            logger.warning("光遇图片写入临时文件失败。")
             replies.append(event.plain_result("图片写入失败，请稍后重试。"))
         finally:
             if path is not None:

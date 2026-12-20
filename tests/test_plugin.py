@@ -26,6 +26,7 @@ def _install_astrbot_stubs() -> None:
     astrbot.__path__ = []
     api_pkg = types.ModuleType("astrbot.api")
     api_pkg.__path__ = []
+    api_pkg.logger = logging.getLogger("astrbot.test")
     event_mod = types.ModuleType("astrbot.api.event")
     star_mod = types.ModuleType("astrbot.api.star")
 
@@ -60,6 +61,9 @@ def _install_astrbot_stubs() -> None:
     sys.modules["astrbot.api"] = api_pkg
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.star"] = star_mod
+
+
+_install_astrbot_stubs()
 
 
 class FakeResult:
@@ -144,6 +148,17 @@ def test_metadata_and_config_are_minimal():
     current_section = changelog.split(version_heading, 1)[1].split("\n## ", 1)[0]
     assert "### 修复" in current_section
     assert "### 新增" in current_section
+
+
+def test_plugin_logging_uses_astrbot_logger():
+    for path in ROOT.glob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert "import logging" not in source, path.name
+        assert "logging.getLogger" not in source, path.name
+    for path in (ROOT / "api.py", ROOT / "main.py"):
+        assert "from astrbot.api import logger" in path.read_text(
+            encoding="utf-8"
+        )
 
 
 def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):

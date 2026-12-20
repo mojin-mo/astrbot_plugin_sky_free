@@ -1,6 +1,6 @@
 """光遇免费接口的数据源、缓存与文本整理。
 
-本模块不依赖 AstrBot 运行时，方便单独测试；所有请求地址和参数都在这里固定，
+除统一日志记录器外不依赖 AstrBot 运行时，方便单独测试；所有请求地址和参数都在这里固定，
 不接受用户传入 URL，也不记录或回显 API Key。
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 import html
 import io
 import json
-import logging
 import re
 import time
 from collections import Counter
@@ -17,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from astrbot.api import logger
 
 from .daily import (
     ArticleCandidate,
@@ -89,8 +89,6 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_TEXT_LENGTH = 1500
 MAX_CACHE_ENTRIES = 64
 CANONICAL_TASKS_TTL = 12 * 3600.0
-
-logger = logging.getLogger("astrbot")
 
 
 class SkyError(Exception):
