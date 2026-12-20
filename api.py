@@ -37,7 +37,7 @@ try:  # AstrBot 自带 Pillow；缺少时保留原图格式，不影响查询。
 except ImportError:  # pragma: no cover - 标准化环境中会安装 Pillow
     Image = None
 
-VERSION = "v0.2.3-beta"
+VERSION = "v0.2.3"
 T1QQ_BASE = "https://api.t1qq.com/api/sky/"
 NE_STATUS_URL = "https://live-queue-sky-merge.game.163.com/queue?type=json"
 NE_WINGS_URL = "https://s.166.net/config/ds_yy_02/ma75_wing_wings.json"
@@ -80,7 +80,7 @@ BWIKI_HEADERS = {
     "Referer": "https://wiki.biligame.com/sky/",
 }
 
-USER_AGENT = "AstrBot-SkyFree/0.2.3-beta"
+USER_AGENT = "AstrBot-SkyFree/0.2.3"
 CACHE_TTL = 300.0
 REQUEST_TIMEOUT = 25.0
 MAX_JSON_BYTES = 2 * 1024 * 1024

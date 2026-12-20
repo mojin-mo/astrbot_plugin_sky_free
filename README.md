@@ -2,7 +2,7 @@
 
 一个精简的《光·遇》免费功能聚合插件：用同一个聊天命令查询每日任务、季蜡/大蜡位置图、每日魔法、红石、复刻、活动、倒计时、服务器状态、公告和光翼统计。
 
-- 当前版本：`v0.2.3-beta`
+- 当前版本：`v0.2.3`
 - 作者：墨墨
 - 最低适配：AstrBot `4.29.3`，同时兼容 `4.30.x`（已在源码层核对 `4.30.4`）
 - 版本约束：`astrbot_version: ">=4.29.3,<5"`
@@ -12,11 +12,12 @@
 
 ## 版本下载
 
-当前版本：**v0.2.3-beta**。各版本 ZIP 均包含完整插件源码，可直接在 AstrBot 中上传安装。
+当前版本：**v0.2.3**。各版本 ZIP 均包含完整插件源码，可直接在 AstrBot 中上传安装。
 
 | 版本 | 插件包 | GitHub Release |
 | --- | --- | --- |
-| v0.2.3-beta（当前，Beta） | [astrbot_plugin_sky_free-v0.2.3-beta.zip](releases/astrbot_plugin_sky_free-v0.2.3-beta.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.3-beta) |
+| v0.2.3（当前） | [astrbot_plugin_sky_free-v0.2.3.zip](releases/astrbot_plugin_sky_free-v0.2.3.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.3) |
+| v0.2.3-beta（历史 Beta） | [astrbot_plugin_sky_free-v0.2.3-beta.zip](releases/astrbot_plugin_sky_free-v0.2.3-beta.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.3-beta) |
 | v0.2.2 | [astrbot_plugin_sky_free-v0.2.2.zip](releases/astrbot_plugin_sky_free-v0.2.2.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.2) |
 | v0.2.1 | [astrbot_plugin_sky_free-v0.2.1.zip](releases/astrbot_plugin_sky_free-v0.2.1.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.1) |
 | v0.2.0 | [astrbot_plugin_sky_free-v0.2.0.zip](releases/astrbot_plugin_sky_free-v0.2.0.zip) | [Release](https://github.com/mojin-mo/astrbot_plugin_sky_free/releases/tag/v0.2.0) |
@@ -28,7 +29,7 @@
 
 完整日志见 [CHANGELOG.md](CHANGELOG.md)。维护约定：每次更新都要新增版本小节，并写清「修复」与「新增」内容。
 
-### v0.2.3-beta
+### v0.2.3
 
 - 修复与合并：将“今日任务图/每日任务”合并为“每日”，“活动日历/活动日历图”合并为“活动”，“今日免费魔法/免费魔法图”合并为“每日魔法”；三组均为图文合并。
 - 修复与精简：删除“季蜡/大蜡位置”文字和“任务位置图”独立功能，目录精简为 11 个功能；红石指令改为 `/光遇 红石` 并修复报错。
@@ -64,7 +65,7 @@
 2. 需要时打开插件配置填写 `t1qq_key`，保存并重载插件。
 3. 在聊天中发送 `/光遇` 或 `/光遇 帮助` 查看菜单。
 
-从旧版本升级时可直接用 `v0.2.3-beta` 的 ZIP 覆盖安装：插件名仍为 `astrbot_plugin_sky_free`，配置结构没有变化，`t1qq_key` 继续使用。手动安装则把 `astrbot_plugin_sky_free` 目录放进 AstrBot 的 `data/plugins/` 后重启或重载插件。
+从旧版本升级时可直接用 `v0.2.3` 的 ZIP 覆盖安装：插件名仍为 `astrbot_plugin_sky_free`，配置结构没有变化，`t1qq_key` 继续使用。手动安装则把 `astrbot_plugin_sky_free` 目录放进 AstrBot 的 `data/plugins/` 后重启或重载插件。
 
 ## 配置（精简到 1 项）
 

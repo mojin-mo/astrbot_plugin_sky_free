@@ -127,7 +127,7 @@ def test_metadata_and_config_are_minimal():
     # 覆盖安装兼容：名称、目录和配置键保持不变。
     assert metadata["name"] == "astrbot_plugin_sky_free"
     assert ROOT.name == metadata["name"]
-    assert metadata["version"] == "v0.2.3-beta"
+    assert metadata["version"] == "v0.2.3"
     assert metadata["display_name"] == ".光遇小助手"
     assert metadata["author"] == "墨墨"
     assert metadata["astrbot_version"] == ">=4.29.3,<5"
@@ -164,7 +164,7 @@ def test_plugin_logging_uses_astrbot_logger():
 def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
     from astrbot_plugin_sky_free import api
 
-    assert api.VERSION == "v0.2.3-beta"
+    assert api.VERSION == "v0.2.3"
     assert len(api.ENDPOINTS) == 11
     ids = [endpoint.id for endpoint in api.ENDPOINTS]
     assert len(ids) == len(set(ids))
