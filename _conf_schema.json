@@ -1,0 +1,9 @@
+{
+  "t1qq_key": {
+    "description": "免费 Key（可选）",
+    "type": "string",
+    "hint": "仅季节倒计时需要。留空仍可使用每日任务、全部图片功能、红石、魔法、活动、状态、公告和光翼统计。申请地址：https://api.t1qq.com/user/key",
+    "default": "",
+    "secret": true
+  }
+}
