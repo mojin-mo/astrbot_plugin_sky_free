@@ -13,19 +13,24 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 import aiohttp
 from astrbot.api import logger
 
 from .daily import (
+    BJT,
     ArticleCandidate,
+    SpiritEvent,
     canonical_task_titles,
     clean_schedule_text,
     clean_shard_text,
+    extract_spirit_location,
     news_article_candidates,
     normalize_tasks,
     now_bjt,
+    parse_dashen_spirit_events,
     parse_event_text,
     parse_task_article,
     today_bjt,
@@ -37,7 +42,7 @@ try:  # AstrBot 自带 Pillow；缺少时保留原图格式，不影响查询。
 except ImportError:  # pragma: no cover - 标准化环境中会安装 Pillow
     Image = None
 
-VERSION = "v0.2.3"
+VERSION = "v0.2.4-beta"
 T1QQ_BASE = "https://api.t1qq.com/api/sky/"
 NE_STATUS_URL = "https://live-queue-sky-merge.game.163.com/queue?type=json"
 NE_WINGS_URL = "https://s.166.net/config/ds_yy_02/ma75_wing_wings.json"
@@ -55,6 +60,35 @@ QM_FK_IMAGE = QM_BASE + "/api/gy/fk/images/sc_image.jpg"
 NINE_GAME_ZONE_URL = "https://a.9game.cn/skygy/"
 NINE_GAME_NEWS_URL = "https://a.9game.cn/skygy/news_1.html"
 BWIKI_TASK_API = "https://wiki.biligame.com/sky/api.php"
+XJR_API = QM_BASE + "/api/gy/xjr/"
+GYCS_API = QM_BASE + "/api/gy/gycs/"
+DASHEN_FEED_URL = "https://inf.ds.163.com/v1/web/feed/basic/getSomeOneFeeds"
+DASHEN_OFFICIAL_UID = "154db622a20e4327ac277bc35d4f2e76"
+DASHEN_FEED_TYPES = "1,2,3,4,6,7,10,11"
+
+SPIRIT_MAPS = (
+    "晨岛",
+    "云野",
+    "雨林",
+    "霞谷",
+    "暮土",
+    "禁阁",
+    "伊甸",
+    "破晓季",
+    "狂欢季",
+)
+XJR_MAPS = (
+    "晨岛",
+    "云野",
+    "雨林",
+    "霞谷",
+    "暮土",
+    "禁阁",
+    "伊甸",
+    "破晓季",
+    "狂欢季",
+)
+BWIKI_SPIRIT_PAGE = "旅行先祖回归记录"
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -79,8 +113,12 @@ BWIKI_HEADERS = {
     "User-Agent": DESKTOP_UA,
     "Referer": "https://wiki.biligame.com/sky/",
 }
+DASHEN_HEADERS = {
+    "User-Agent": DESKTOP_UA,
+    "Accept": "application/json,text/plain,*/*",
+}
 
-USER_AGENT = "AstrBot-SkyFree/0.2.3"
+USER_AGENT = "AstrBot-SkyFree/0.2.4-beta"
 CACHE_TTL = 300.0
 REQUEST_TIMEOUT = 25.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -116,6 +154,7 @@ class APIResult:
     text: str = ""
     image: bytes | None = None
     ext: str = "jpg"
+    extra_images: tuple[tuple[bytes, str], ...] = ()
 
 
 # 按展示顺序排列；序号即 /光遇 <序号> 使用的编号。
@@ -139,6 +178,15 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "daily_combined",
     ),
     Endpoint(
+        "tokens",
+        "每日代币",
+        ("每日代币", "代币", "光遇每日代币", "db"),
+        "both",
+        False,
+        "qmkjcm_rwt",
+        "db",
+    ),
+    Endpoint(
         "candle_image",
         "季蜡位置图",
         ("季蜡图", "季节蜡烛图", "season-candle-image", "scjl"),
@@ -149,11 +197,20 @@ ENDPOINTS: tuple[Endpoint, ...] = (
     ),
     Endpoint(
         "bigcandle_image",
-        "大蜡位置图",
-        ("大蜡图", "大蜡烛图", "big-candle-image", "scdl"),
-        "image",
+        "大蜡烛位置",
+        (
+            "大蜡",
+            "大蜡图",
+            "大蜡烛",
+            "大蜡烛图",
+            "大蜡烛位置",
+            "大蜡烛位置图",
+            "big-candle-image",
+            "scdl",
+        ),
+        "both",
         False,
-        "qmkjcm_image",
+        "qmkjcm_rwt",
         "sc/scdl",
     ),
     Endpoint(
@@ -186,12 +243,29 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "sc/gf/djs",
     ),
     Endpoint(
+        "xjr",
+        "小金人位置图",
+        ("小金人", "小金人位置", "小金人位置图", "光之翼位置", "光翼位置图", "xjr"),
+        "image",
+        False,
+        "xjr_images",
+    ),
+    Endpoint(
         "shard",
         "红石",
-        ("红石", "红石天气", "shard", "gytq"),
-        "text",
+        (
+            "红石",
+            "红石天气",
+            "红石落石点",
+            "落石点",
+            "落石",
+            "shard",
+            "gytq",
+            "lsd",
+        ),
+        "both",
         False,
-        "shard_text",
+        "shard_combined",
         "gytq",
     ),
     Endpoint(
@@ -214,11 +288,18 @@ ENDPOINTS: tuple[Endpoint, ...] = (
     ),
     Endpoint(
         "ts_image",
-        "复刻先祖图",
-        ("复刻", "复刻图", "复刻先祖", "traveling-spirit", "scfk"),
-        "image",
+        "复刻先祖",
+        (
+            "复刻",
+            "复刻图",
+            "复刻先祖",
+            "复刻先祖(新)",
+            "traveling-spirit",
+            "scfk",
+        ),
+        "both",
         False,
-        "qmkjcm_image",
+        "spirit_combined",
         "sc/scfk",
     ),
     Endpoint(
@@ -238,6 +319,14 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "netease_notice",
     ),
     Endpoint(
+        "gycs",
+        "光翼查询",
+        ("光翼查询", "光翼进度", "账号光翼", "gycs"),
+        "text",
+        False,
+        "qmkjcm_gycs",
+    ),
+    Endpoint(
         "wings",
         "光翼统计",
         ("光翼", "光翼统计", "wings"),
@@ -250,7 +339,6 @@ ENDPOINTS: tuple[Endpoint, ...] = (
 # QMKJCM 新接口的固定图片编号：季蜡图 01、任务图 02、大蜡图 03、近期活动日历 08。
 _QM_GUIDE_IMAGES: dict[str, tuple[str, str]] = {
     "candle_image": ("jlwz", "01"),
-    "bigcandle_image": ("dljz", "03"),
 }
 
 
@@ -279,38 +367,34 @@ def resolve_endpoint(name: str) -> Endpoint | None:
 
 def help_text() -> str:
     return (
-        f"🕯 .光遇小助手 {VERSION}\n"
-        "OneBot V11 / QQ 官方机器人 / 个人微信通用\n\n"
-        "/光遇                  查看全部功能\n"
-        "/光遇 <名称或编号>     直接调用，例如 /光遇 每日\n"
-        "/光遇 帮助             查看本说明\n\n"
-        "/光遇 每日             每日任务文字 + 任务图（免 Key）\n"
-        "/光遇 状态             服务器排队状态（免 Key）\n"
-        "/光遇 公告 [live|pc|qa]  官方公告（免 Key）\n"
-        "/光遇 光翼             光翼统计（免 Key）\n\n"
-        "每日、全部图片功能、红石、每日魔法、活动、状态、公告、光翼均可免 Key。\n"
-        "倒计时需在后台填写可选配置 t1qq_key。\n"
-        "群聊请使用唤醒前缀或 @ 机器人。"
+        f"🕯 光遇小助手 {VERSION}\n\n"
+        "/光遇              查看全部功能\n"
+        "/光遇 <名称或编号> 直接调用\n"
+        "/光遇 帮助         查看本说明\n\n"
+        "/光遇 每日         每日任务文字 + 今日任务图\n"
+        "/光遇 每日代币     每日代币获取方式\n"
+        "/光遇 每日魔法     每日魔法文字 + 魔法图\n"
+        "/光遇 小金人 <地图> 小金人位置图\n"
+        "/光遇 红石         红石落石点信息\n"
+        "/光遇 复刻         复刻先祖信息 + 兑换树\n"
+        "/光遇 活动         活动文字 + 日历图\n"
+        "/光遇 状态         服务器排队状态\n"
+        "/光遇 公告 [live|pc|qa] 官方公告\n"
+        "/光遇 光翼查询 <ID> 光翼查询\n"
+        "/光遇 光翼         光翼统计\n"
+        "/光遇 倒计时       季节倒计时（需 Key）"
     )
 
 
 def catalog_text() -> str:
-    lines = [f"📚 .光遇小助手（共 {len(ENDPOINTS)} 个）"]
+    lines = [f"📚 光遇小助手（共 {len(ENDPOINTS)} 个）"]
     for index, endpoint in enumerate(ENDPOINTS, 1):
         kind = {"image": "图", "text": "文字", "both": "图文"}.get(
             endpoint.kind, "文字"
         )
         access = "需 Key" if endpoint.needs_key else "免 Key"
         lines.append(f"{index}. {endpoint.title} · {kind} · {access}")
-    free_names = "、".join(e.title for e in ENDPOINTS if not e.needs_key)
-    lines.extend(
-        (
-            "",
-            f"免 Key：{free_names}",
-            "其余功能需在后台填写可选配置 t1qq_key。",
-            "调用：/光遇 <序号或名称>，例如 /光遇 活动",
-        )
-    )
+    lines.extend(("", "调用：/光遇 <序号或名称>"))
     return "\n".join(lines)
 
 
@@ -767,6 +851,89 @@ def _image_caption(endpoint: Endpoint) -> str:
     return f"🕯 光遇{endpoint.title}"
 
 
+def _format_countdown(delta: timedelta) -> str:
+    total = max(0, int(delta.total_seconds()))
+    days, remainder = divmod(total, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{days}天{hours}小时{minutes}分{seconds}秒"
+
+
+def _parse_spirit_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("/", "-")
+    for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, pattern)
+            break
+        except ValueError:
+            continue
+    else:
+        return None
+    return parsed.replace(tzinfo=BJT)
+
+
+def _spirit_entries(payload: object) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for key in ("current", "next", "previous", "history"):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            marker = (
+                str(item.get("start_time") or ""),
+                str(item.get("end_time") or ""),
+                str(item.get("ancestor") or ""),
+            )
+            if marker in seen:
+                continue
+            seen.add(marker)
+            entries.append(item)
+    return entries
+
+
+def _wiki_date(value: str) -> datetime | None:
+    text = value.strip().replace("/", "-")
+    for pattern in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, pattern).replace(tzinfo=BJT)
+        except ValueError:
+            continue
+    return None
+
+
+def _bwiki_spirit_names(
+    wikitext: str, start: datetime, end: datetime
+) -> tuple[list[str], list[str]]:
+    names: list[str] = []
+    maps: list[str] = []
+    for block in re.findall(r"\{\{\s*复刻项\s*\|(.*?)\}\}", wikitext, flags=re.DOTALL):
+        fields: dict[str, str] = {}
+        for part in block.split("|"):
+            key, separator, value = part.partition("=")
+            if separator:
+                fields[key.strip()] = value.strip()
+        begin = _wiki_date(fields.get("开始时间", ""))
+        finish = _wiki_date(fields.get("结束时间", ""))
+        if begin is None or finish is None:
+            continue
+        if begin.date() != start.date() or finish.date() != end.date():
+            continue
+        name = _inline(fields.get("先祖中文名"))
+        place = _inline(fields.get("所属地图"))
+        if name and name not in names:
+            names.append(name)
+        if place and place not in maps:
+            maps.append(place)
+    return names, maps
+
+
 class SkyAPI:
     """最小 HTTP 客户端：固定上游、限时缓存、不跟随跳转。"""
 
@@ -797,7 +964,8 @@ class SkyAPI:
         cache_arg = arg.lower() if endpoint.id == "announcements" else ""
         cache_key = (endpoint.id, cache_arg, today_bjt())
         now = time.monotonic()
-        if self._cache_ttl:
+        cache_enabled = bool(self._cache_ttl) and endpoint.id != "ts_image"
+        if cache_enabled:
             hit = self._cache.get(cache_key)
             if hit is not None and hit[0] > now:
                 return hit[1]
@@ -805,7 +973,7 @@ class SkyAPI:
         result = await self._call_endpoint(endpoint, arg)
         if not result.text and result.image is None:
             raise SkyError("功能返回内容为空。")
-        if self._cache_ttl:
+        if cache_enabled:
             self._cache[cache_key] = (now + self._cache_ttl, result)
             if len(self._cache) > MAX_CACHE_ENTRIES:
                 self._cache = {
@@ -825,8 +993,16 @@ class SkyAPI:
             return APIResult(text=render_t1qq(endpoint.id, data))
         if handler == "daily_combined":
             return await self._daily_combined()
-        if handler == "shard_text":
-            return APIResult(text=await self._shard_text(endpoint))
+        if handler == "qmkjcm_rwt":
+            return await self._qmkjcm_rwt_combined(endpoint)
+        if handler == "qmkjcm_gycs":
+            return await self._qmkjcm_gycs(arg)
+        if handler == "xjr_images":
+            return await self._xjr_images(arg)
+        if handler == "shard_combined":
+            return await self._shard_combined(endpoint)
+        if handler == "spirit_combined":
+            return await self._spirit_combined()
         if handler == "events_combined":
             return await self._events_combined(endpoint)
         if handler == "magic_combined":
@@ -957,22 +1133,375 @@ class SkyAPI:
             pass
         raise last_error or SkyError("今日图片暂不可用，请稍后重试。")
 
-    async def _qmkjcm_ts_image(self) -> tuple[bytes, str]:
+    async def _qmkjcm_rwt_combined(self, endpoint: Endpoint) -> APIResult:
+        today = today_bjt()
+        if endpoint.id == "tokens":
+            guide_type = "db"
+            title = "🪙 光遇每日代币"
+            hint = "今日代币获取方式见下图。"
+        else:
+            guide_type = "dljz"
+            title = "🕯 光遇大蜡烛位置"
+            hint = "今日大蜡烛位置见下图。"
+        last_error: SkyError | None = None
+        try:
+            payload = await self._request_json(
+                QM_GUIDE_BASE + guide_type + "/", headers=QMKJCM_HEADERS
+            )
+            if not isinstance(payload, dict):
+                raise SkyError("今日图源返回格式异常。")
+            if str(payload.get("code")) != "200":
+                self._raise_api_error(payload)
+            if str(payload.get("date") or "") != today:
+                raise SkyError("今日图源尚未更新到今天的日期。")
+            status = str(payload.get("status") or "")
+            raw_text = _inline(payload.get("text"))
+            body = ""
+            if raw_text and raw_text not in {"数据正常", "正常", "ok", "OK"}:
+                body = clean_schedule_text(raw_text)
+            image: bytes | None = None
+            ext = "jpg"
+            image_url = payload.get("tcurl") or payload.get("image")
+            if isinstance(image_url, str) and image_url.startswith(
+                ("https://", "http://")
+            ):
+                try:
+                    image, ext = await self._fetch_image(
+                        image_url, headers=QMKJCM_IMAGE_HEADERS
+                    )
+                except SkyError as exc:
+                    last_error = exc
+            if not body and image is None:
+                if status in {"no_event", "empty", "ended"}:
+                    body = "今日暂无内容。"
+                elif status and status != "normal":
+                    raise SkyError("今日图源暂无内容。")
+                else:
+                    raise last_error or SkyError("今日图源没有返回内容。")
+            if not body and image is not None:
+                body = hint
+            return APIResult(text=_finish(title, body), image=image, ext=ext)
+        except SkyError as exc:
+            last_error = exc
+        if endpoint.id == "bigcandle_image" and self.key:
+            try:
+                data, ext = await self._t1qq_image(endpoint, use_key=True)
+                return APIResult(
+                    text=_finish(title, "今日大蜡烛位置见下图。"),
+                    image=data,
+                    ext=ext,
+                )
+            except SkyError as exc:
+                last_error = exc
+        raise last_error or SkyError("今日内容暂不可用，请稍后重试。")
+
+    async def _xjr_images(self, arg: str) -> APIResult:
+        map_name = (arg or "").strip().replace(" ", "")
+        if not map_name:
+            raise SkyError(
+                "请指定地图：" + "、".join(XJR_MAPS) + "。"
+            )
+        if map_name not in XJR_MAPS:
+            raise SkyError(
+                "不支持的地图；可选：" + "、".join(XJR_MAPS) + "。"
+            )
+        payload = await self._request_json(
+            XJR_API,
+            params={"map": map_name},
+            headers=QMKJCM_HEADERS,
+        )
+        if not isinstance(payload, dict):
+            raise SkyError("小金人位置图返回格式异常。")
+        if str(payload.get("code")) != "200":
+            self._raise_api_error(payload)
+        raw_images = payload.get("images")
+        if not isinstance(raw_images, list):
+            raise SkyError("小金人位置图没有返回图片。")
+        fetched: list[tuple[bytes, str]] = []
+        for item in raw_images[:10]:
+            if not isinstance(item, dict):
+                continue
+            image_url = item.get("url")
+            if not isinstance(image_url, str) or not image_url.startswith(
+                ("https://", "http://")
+            ):
+                continue
+            try:
+                fetched.append(
+                    await self._fetch_image(
+                        image_url, headers=QMKJCM_IMAGE_HEADERS
+                    )
+                )
+            except SkyError:
+                continue
+        if not fetched:
+            raise SkyError("小金人位置图暂时无法获取，请稍后重试。")
+        first_data, first_ext = fetched[0]
+        return APIResult(
+            text=_finish(
+                "🗺️ 光遇小金人位置图",
+                f"地图：{map_name}\n共 {len(fetched)} 张",
+            ),
+            image=first_data,
+            ext=first_ext,
+            extra_images=tuple(fetched[1:]),
+        )
+
+    async def _qmkjcm_gycs(self, arg: str) -> APIResult:
+        role_id = (arg or "").strip()
+        if not role_id:
+            raise SkyError("请提供角色ID，例如：/光遇 光翼查询 123456789。")
+        if not re.fullmatch(r"[0-9A-Za-z_-]{4,32}", role_id):
+            raise SkyError("角色ID格式不正确。")
+        _, raw = await self._request_raw(
+            GYCS_API,
+            params={"id": role_id, "format": "text"},
+            headers=QMKJCM_HEADERS,
+            limit=MAX_PAGE_BYTES,
+        )
+        text = raw.decode("utf-8-sig", "replace").strip()
+        if not text:
+            raise SkyError("光翼查询没有返回有效内容。")
+        if text.startswith("{"):
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                if str(payload.get("code") or "") != "200":
+                    raise SkyError("光翼查询服务暂时不可用，请稍后重试。")
+                data = payload.get("data")
+                if isinstance(data, str) and data.strip():
+                    text = data.strip()
+                elif isinstance(payload.get("text"), str):
+                    text = str(payload["text"]).strip()
+        if (
+            "连接查询服务失败" in text
+            or "Failed to connect" in text
+            or "timed out" in text.lower()
+        ):
+            raise SkyError("光翼查询服务暂时不可用，请稍后重试。")
+        return APIResult(text=_finish("🪽 光遇光翼查询", text))
+
+    async def _official_spirit_events(self) -> list[SpiritEvent]:
+        now = now_bjt()
+        params = {
+            "feedTypes": DASHEN_FEED_TYPES,
+            "someOneUid": DASHEN_OFFICIAL_UID,
+            "maxTime": str(int((now.timestamp() + 86400) * 1000)),
+            "minTime": "0",
+        }
+        feeds: list[dict] = []
+        for _ in range(4):
+            payload = await self._request_json(
+                DASHEN_FEED_URL, params=params, headers=DASHEN_HEADERS
+            )
+            if not isinstance(payload, dict):
+                raise SkyError("官方复刻信息返回格式异常。")
+            result = payload.get("result")
+            if not isinstance(result, dict):
+                raise SkyError("官方复刻信息返回格式异常。")
+            page_feeds = result.get("feeds")
+            if not isinstance(page_feeds, list) or not page_feeds:
+                break
+            feeds.extend(item for item in page_feeds if isinstance(item, dict))
+            next_range = result.get("nextRangeParam")
+            if not isinstance(next_range, dict):
+                break
+            next_max = next_range.get("maxTime")
+            if not next_max or str(next_max) == params.get("maxTime"):
+                break
+            params = {
+                **params,
+                "maxTime": str(next_max),
+                "minTime": str(next_range.get("minTime") or "0"),
+            }
+        return parse_dashen_spirit_events(feeds)
+
+    async def _bwiki_spirit_details(
+        self, event: SpiritEvent
+    ) -> tuple[list[str], list[str], list[str]]:
+        try:
+            data = await self._request_json(
+                BWIKI_TASK_API,
+                params={
+                    "action": "parse",
+                    "page": BWIKI_SPIRIT_PAGE,
+                    "prop": "wikitext",
+                    "format": "json",
+                },
+                headers=BWIKI_HEADERS,
+            )
+        except SkyError:
+            return [], [], []
+        wikitext = ""
+        if isinstance(data, dict):
+            parse = data.get("parse")
+            if isinstance(parse, dict):
+                value = parse.get("wikitext")
+                if isinstance(value, dict):
+                    wikitext = str(value.get("*") or "")
+        if not wikitext:
+            return [], [], []
+        names, maps = _bwiki_spirit_names(wikitext, event.start, event.end)
+        images: list[str] = []
+        for name in names[:4]:
+            try:
+                result = await self._request_json(
+                    BWIKI_TASK_API,
+                    params={
+                        "action": "query",
+                        "list": "allimages",
+                        "aiprefix": f"{name}复刻兑换图",
+                        "ailimit": "20",
+                        "format": "json",
+                    },
+                    headers=BWIKI_HEADERS,
+                )
+            except SkyError:
+                continue
+            query = result.get("query") if isinstance(result, dict) else None
+            files = query.get("allimages") if isinstance(query, dict) else None
+            if not isinstance(files, list):
+                continue
+            for item in files:
+                if not isinstance(item, dict):
+                    continue
+                filename = str(item.get("name") or "")
+                url = item.get("url")
+                if "复刻兑换图" in filename and isinstance(url, str) and url.startswith(
+                    ("https://", "http://")
+                ):
+                    images.append(url)
+                    break
+        return names, maps, images
+
+    async def _spirit_details(
+        self, event: SpiritEvent
+    ) -> tuple[list[str], list[str], list[str]]:
+        names: list[str] = []
+        maps: list[str] = []
+        images: list[str] = []
         try:
             payload = await self._request_json(
                 QM_GUIDE_BASE + "fx/", headers=QMKJCM_HEADERS
             )
-            if isinstance(payload, dict) and str(payload.get("code")) == "200":
-                image_url = payload.get("tcurl") or payload.get("image")
-                if isinstance(image_url, str) and image_url.startswith(
+            entries = (
+                _spirit_entries(payload)
+                if isinstance(payload, dict) and str(payload.get("code")) == "200"
+                else []
+            )
+            matched: list[dict[str, Any]] = []
+            for entry in entries:
+                start = _parse_spirit_time(
+                    entry.get("start_time") or entry.get("start_date")
+                )
+                end = _parse_spirit_time(
+                    entry.get("end_time") or entry.get("end_date")
+                )
+                if (
+                    start is not None
+                    and end is not None
+                    and start.date() == event.start.date()
+                    and end.date() == event.end.date()
+                ):
+                    matched.append(entry)
+            if not matched:
+                for entry in entries:
+                    start = _parse_spirit_time(
+                        entry.get("start_time") or entry.get("start_date")
+                    )
+                    if start is not None and start.date() == event.start.date():
+                        matched.append(entry)
+            for entry in matched:
+                name = _inline(entry.get("ancestor"))
+                place = _inline(entry.get("map"))
+                image = entry.get("image_url")
+                if name and name not in names:
+                    names.append(name)
+                if place and place not in maps:
+                    maps.append(place)
+                if isinstance(image, str) and image.startswith(
                     ("https://", "http://")
                 ):
-                    return await self._fetch_image(
-                        image_url, headers=QMKJCM_IMAGE_HEADERS
-                    )
+                    images.append(image)
         except SkyError:
             pass
-        return await self._fetch_image(QM_FK_IMAGE, headers=QMKJCM_IMAGE_HEADERS)
+        if not names or not maps or not images:
+            b_names, b_maps, b_images = await self._bwiki_spirit_details(event)
+            for name in b_names:
+                if name not in names:
+                    names.append(name)
+            for place in b_maps:
+                if place not in maps:
+                    maps.append(place)
+            if not images:
+                images.extend(b_images)
+        if not maps:
+            location = extract_spirit_location(event.text)
+            if location:
+                maps.append(location)
+        return names, maps, images
+
+    async def _spirit_combined(self) -> APIResult:
+        events = await self._official_spirit_events()
+        now = now_bjt()
+        active = [event for event in events if event.start <= now < event.end]
+        upcoming = [event for event in events if event.start > now]
+        if active:
+            event = max(active, key=lambda item: (item.start, item.end))
+        elif upcoming:
+            event = min(upcoming, key=lambda item: (item.start, item.end))
+        else:
+            return APIResult(text="目前不在复刻期间")
+        names, maps, image_urls = await self._spirit_details(event)
+        fetched: list[tuple[bytes, str]] = []
+        for url in image_urls[:8]:
+            try:
+                fetched.append(
+                    await self._fetch_image(
+                        url, headers=QMKJCM_IMAGE_HEADERS
+                    )
+                )
+            except SkyError:
+                try:
+                    fetched.append(
+                        await self._fetch_image(url, headers=BWIKI_HEADERS)
+                    )
+                except SkyError:
+                    continue
+        now = now_bjt()
+        if now >= event.end:
+            return APIResult(text="目前不在复刻期间")
+        running = event.start <= now < event.end
+        lines = [
+            "复刻先祖：" + ("、".join(names) if names else "官方已公布"),
+            "所在位置：" + ("、".join(maps) if maps else "官方公告未注明"),
+            f"复刻时间：{event.start:%Y-%m-%d %H:%M} 至 {event.end:%Y-%m-%d %H:%M}",
+        ]
+        if running:
+            lines.extend(
+                [
+                    "当前状态：复刻进行中",
+                    "复刻倒计时：" + _format_countdown(event.end - now),
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "当前状态：尚未开始（官方已公布）",
+                    "距离复刻时间还有：" + _format_countdown(event.start - now),
+                ]
+            )
+        lines.append("兑换树：" + ("见下图" if fetched else "暂未获取"))
+        first_data = fetched[0][0] if fetched else None
+        first_ext = fetched[0][1] if fetched else "jpg"
+        return APIResult(
+            text=_finish("🕯 光遇复刻", "\n".join(lines)),
+            image=first_data,
+            ext=first_ext,
+            extra_images=tuple(fetched[1:]),
+        )
 
     async def _qmkjcm_magic(self) -> dict[str, Any]:
         _, data = await self._request_raw(
@@ -1036,13 +1565,10 @@ class SkyAPI:
     async def _qmkjcm_image_endpoint(self, endpoint: Endpoint) -> APIResult:
         last_error: SkyError | None = None
         try:
-            if endpoint.id == "ts_image":
-                data, ext = await self._qmkjcm_ts_image()
-            else:
-                mapping = _QM_GUIDE_IMAGES.get(endpoint.id)
-                if mapping is None:
-                    raise SkyError("未支持的图片功能。")
-                data, ext = await self._qmkjcm_guide_image(*mapping)
+            mapping = _QM_GUIDE_IMAGES.get(endpoint.id)
+            if mapping is None:
+                raise SkyError("未支持的图片功能。")
+            data, ext = await self._qmkjcm_guide_image(*mapping)
             return APIResult(text=_image_caption(endpoint), image=data, ext=ext)
         except SkyError as exc:
             last_error = exc
@@ -1174,35 +1700,45 @@ class SkyAPI:
             raise SkyError("活动文字暂无内容。")
         return text
 
-    async def _qmkjcm_shard_text(self) -> str:
-        payload = await self._request_json(
-            QM_GUIDE_BASE + "lsd/", headers=QMKJCM_HEADERS
-        )
-        if not isinstance(payload, dict):
-            raise SkyError("红石文字返回格式异常。")
-        if str(payload.get("code")) != "200":
-            self._raise_api_error(payload)
-        if str(payload.get("date") or "") != today_bjt():
-            raise SkyError("红石文字尚未更新到今天的日期。")
-        text = clean_shard_text(str(payload.get("text") or ""))
-        if not text:
-            raise SkyError("红石文字暂无内容。")
-        return text
-
-    async def _shard_text(self, endpoint: Endpoint) -> str:
+    async def _shard_combined(self, endpoint: Endpoint) -> APIResult:
         last_error: SkyError | None = None
         try:
-            text = await self._qmkjcm_shard_text()
-            return _finish("🪨 光遇红石", text)
+            payload = await self._request_json(
+                QM_GUIDE_BASE + "lsd/", headers=QMKJCM_HEADERS
+            )
+            if not isinstance(payload, dict):
+                raise SkyError("红石文字返回格式异常。")
+            if str(payload.get("code")) != "200":
+                self._raise_api_error(payload)
+            if str(payload.get("date") or "") != today_bjt():
+                raise SkyError("红石内容尚未更新到今天的日期。")
+            text = clean_shard_text(str(payload.get("text") or ""))
+            if not text:
+                raise SkyError("红石内容暂无文字说明。")
+            image: bytes | None = None
+            ext = "jpg"
+            image_url = payload.get("tcurl") or payload.get("image")
+            if isinstance(image_url, str) and image_url.startswith(
+                ("https://", "http://")
+            ):
+                try:
+                    image, ext = await self._fetch_image(
+                        image_url, headers=QMKJCM_IMAGE_HEADERS
+                    )
+                except SkyError:
+                    image = None
+            return APIResult(
+                text=_finish("🪨 光遇红石", text), image=image, ext=ext
+            )
         except SkyError as exc:
             last_error = exc
         if self.key:
             try:
                 payload = await self._t1qq_json(endpoint)
-                return render_t1qq("shard", payload)
+                return APIResult(text=render_t1qq("shard", payload))
             except SkyError as exc:
                 last_error = exc
-        raise last_error or SkyError("红石文字暂不可用，请稍后重试。")
+        raise last_error or SkyError("红石内容暂不可用，请稍后重试。")
 
     async def _events_text(self) -> str:
         blocks: list[str] = []

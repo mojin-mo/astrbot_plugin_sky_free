@@ -73,26 +73,28 @@ class SkyFreePlugin(Star):
         replies: list[Any] = []
         if result.text:
             replies.append(event.plain_result(result.text))
-        if result.image is None:
-            return replies
-
-        path: str | None = None
-        try:
-            fd, path = tempfile.mkstemp(
-                prefix="astrbot_skyfree_", suffix=f".{result.ext}"
-            )
-            with os.fdopen(fd, "wb") as file:
-                file.write(result.image)
-            event.track_temporary_local_file(path)
-            owned_path, path = path, None
-            replies.append(event.image_result(owned_path))
-        except OSError:
-            logger.warning("光遇图片写入临时文件失败。")
-            replies.append(event.plain_result("图片写入失败，请稍后重试。"))
-        finally:
-            if path is not None:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        images: list[tuple[bytes, str]] = []
+        if result.image is not None:
+            images.append((result.image, result.ext))
+        images.extend(result.extra_images)
+        for data, ext in images:
+            path: str | None = None
+            try:
+                fd, path = tempfile.mkstemp(
+                    prefix="astrbot_skyfree_", suffix=f".{ext}"
+                )
+                with os.fdopen(fd, "wb") as file:
+                    file.write(data)
+                event.track_temporary_local_file(path)
+                owned_path, path = path, None
+                replies.append(event.image_result(owned_path))
+            except OSError:
+                logger.warning("光遇图片写入临时文件失败。")
+                replies.append(event.plain_result("图片写入失败，请稍后重试。"))
+            finally:
+                if path is not None:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
         return replies

@@ -8,7 +8,7 @@ import logging
 import os
 import sys
 import types
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -120,6 +120,28 @@ def _webp() -> bytes:
     return buffer.getvalue()
 
 
+def _spirit_feed(
+    post_id: str,
+    text: str,
+    announced: datetime,
+    *,
+    title: str = "",
+    images: tuple[str, ...] = (),
+) -> dict:
+    body: dict = {"text": text}
+    if title:
+        body["title"] = title
+    if images:
+        body["media"] = [
+            {"url": url, "mimeType": "image/png"} for url in images
+        ]
+    return {
+        "id": post_id,
+        "createTime": int(announced.timestamp() * 1000),
+        "content": json.dumps({"type": 2, "body": body}, ensure_ascii=False),
+    }
+
+
 def test_metadata_and_config_are_minimal():
     metadata = yaml.safe_load((ROOT / "metadata.yaml").read_text(encoding="utf-8"))
     schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
@@ -127,8 +149,8 @@ def test_metadata_and_config_are_minimal():
     # 覆盖安装兼容：名称、目录和配置键保持不变。
     assert metadata["name"] == "astrbot_plugin_sky_free"
     assert ROOT.name == metadata["name"]
-    assert metadata["version"] == "v0.2.3"
-    assert metadata["display_name"] == ".光遇小助手"
+    assert metadata["version"] == "v0.2.4-beta"
+    assert metadata["display_name"] == "光遇小助手"
     assert metadata["author"] == "墨墨"
     assert metadata["astrbot_version"] == ">=4.29.3,<5"
     assert metadata["support_platforms"] == [
@@ -164,8 +186,8 @@ def test_plugin_logging_uses_astrbot_logger():
 def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
     from astrbot_plugin_sky_free import api
 
-    assert api.VERSION == "v0.2.3"
-    assert len(api.ENDPOINTS) == 11
+    assert api.VERSION == "v0.2.4-beta"
+    assert len(api.ENDPOINTS) == 14
     ids = [endpoint.id for endpoint in api.ENDPOINTS]
     assert len(ids) == len(set(ids))
 
@@ -178,14 +200,17 @@ def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
 
     assert [e.id for e in api.ENDPOINTS if not e.needs_key] == [
         "daily",
+        "tokens",
         "candle_image",
         "bigcandle_image",
         "magic",
+        "xjr",
         "shard",
         "events",
         "ts_image",
         "status",
         "announcements",
+        "gycs",
         "wings",
     ]
     assert all(
@@ -194,25 +219,33 @@ def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
         if endpoint.kind == "image"
     )
     assert api.resolve_endpoint("1").id == "daily"
-    assert api.resolve_endpoint("11").id == "wings"
-    assert api.resolve_endpoint("12") is None
+    assert api.resolve_endpoint("14").id == "wings"
+    assert api.resolve_endpoint("15") is None
     assert api.resolve_endpoint("季蜡") is None
     assert api.resolve_endpoint("任务图") is None
     assert api.resolve_endpoint("季蜡图").id == "candle_image"
     assert api.resolve_endpoint("魔法图") is api.resolve_endpoint("每日魔法")
     assert api.resolve_endpoint("magic").id == "magic"
     assert api.resolve_endpoint("红石").id == "shard"
+    assert api.resolve_endpoint("落石点").id == "shard"
+    assert api.resolve_endpoint("每日代币").id == "tokens"
+    assert api.resolve_endpoint("代币").id == "tokens"
+    assert api.resolve_endpoint("大蜡图").id == "bigcandle_image"
+    assert api.resolve_endpoint("小金人").id == "xjr"
+    assert api.resolve_endpoint("光翼查询").id == "gycs"
+    assert api.resolve_endpoint("复刻").id == "ts_image"
     assert api.resolve_endpoint("活动") is api.resolve_endpoint("活动日历图")
     assert api.resolve_endpoint("任务") is api.resolve_endpoint("每日")
     assert api.resolve_endpoint("old-not-an-id") is None
     assert api.resolve_endpoint("接口") is None
 
     catalog = api.catalog_text()
-    assert "共 11 个" in catalog
-    assert ".光遇小助手" in catalog
+    assert "共 14 个" in catalog
+    assert "光遇小助手" in catalog
+    assert ".光遇小助手" not in catalog
     assert "季蜡/大蜡位置" not in catalog
     assert "季蜡/大蜡位置" not in api.help_text()
-    assert "t1qq_key" in catalog
+    assert "需 Key" in catalog
     assert len(catalog) <= 1500
     assert len(api.help_text()) <= 1500
     for output in (catalog, api.help_text()):
@@ -675,10 +708,13 @@ def test_activity_combines_text_and_image_without_urls(
     assert "来源" not in result.text
 
 
-def test_shard_uses_keyless_current_text(sky_api, monkeypatch, daily_module):
+def test_shard_combines_keyless_text_and_image(
+    sky_api, monkeypatch, daily_module
+):
     from astrbot_plugin_sky_free import api
 
     today = daily_module.today_bjt()
+    jpeg = _jpeg()
 
     async def fake_json(url, *, params=None, headers=None):
         assert url == api.QM_GUIDE_BASE + "lsd/"
@@ -691,12 +727,19 @@ def test_shard_uses_keyless_current_text(sky_api, monkeypatch, daily_module):
                 "时间:7:08-8:00、13:08-14:00\n落石机制说明:\n"
                 "https://example.invalid/shard.png"
             ),
+            "image": "https://example.invalid/shard.webp",
         }
+
+    async def fake_raw(url, *, params=None, headers=None, limit):
+        assert url == "https://example.invalid/shard.webp"
+        return "image/jpeg", jpeg
 
     client = api.SkyAPI("", cache_ttl=0)
     monkeypatch.setattr(client, "_request_json", fake_json)
+    monkeypatch.setattr(client, "_request_raw", fake_raw)
     result = asyncio.run(client.call(api.resolve_endpoint("红石")))
-    assert result.image is None
+    assert result.image == jpeg
+    assert result.ext == "jpg"
     assert "位置：霞谷雪隐峰" in result.text
     assert "性质：红石" in result.text
     assert "时间：7:08-8:00、13:08-14:00" in result.text
@@ -788,7 +831,6 @@ def test_daily_magic_combines_text_and_image_without_key(sky_api, monkeypatch):
     ("command", "guide_type", "file_number"),
     [
         ("季蜡图", "jlwz", "01"),
-        ("大蜡图", "dljz", "03"),
     ],
 )
 def test_image_endpoints_use_qmkjcm_without_key_and_convert_webp(
@@ -997,14 +1039,14 @@ def test_plugin_dispatch(main_module, monkeypatch):
 
     catalog_results = asyncio.run(_collect(plugin, event))
     assert catalog_results[0].kind == "plain"
-    assert "共 11 个" in catalog_results[0].value
+    assert "共 14 个" in catalog_results[0].value
     assert "来源" not in catalog_results[0].value
     assert "接口" not in catalog_results[0].value
     assert calls == []
 
     help_results = asyncio.run(_collect(plugin, event, "帮助"))
     assert help_results[0].kind == "plain"
-    assert ".光遇小助手" in help_results[0].value
+    assert "光遇小助手" in help_results[0].value
     assert "接口" not in help_results[0].value
 
     old_command = asyncio.run(_collect(plugin, event, "接口"))
@@ -1034,6 +1076,10 @@ def test_plugin_dispatch(main_module, monkeypatch):
     assert calls[-1] == ("daily", "")
     assert "每日:" in called[0].value
 
+    called = asyncio.run(_collect(plugin, event, "每日代币"))
+    assert calls[-1] == ("tokens", "")
+    assert "每日代币:" in called[0].value
+
     called = asyncio.run(_collect(plugin, event, "每日魔法"))
     assert calls[-1] == ("magic", "")
     assert "每日魔法:" in called[0].value
@@ -1041,6 +1087,22 @@ def test_plugin_dispatch(main_module, monkeypatch):
     called = asyncio.run(_collect(plugin, event, "红石"))
     assert calls[-1] == ("shard", "")
     assert "红石:" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "大蜡"))
+    assert calls[-1] == ("bigcandle_image", "")
+    assert "大蜡烛位置:" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "小金人", "晨岛"))
+    assert calls[-1] == ("xjr", "晨岛")
+    assert "小金人位置图:晨岛" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "光翼查询", "123456789"))
+    assert calls[-1] == ("gycs", "123456789")
+    assert "光翼查询:123456789" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "复刻"))
+    assert calls[-1] == ("ts_image", "")
+    assert "复刻先祖:" in called[0].value
 
     unknown = asyncio.run(_collect(plugin, event, "不存在"))
     assert "未知功能" in unknown[0].value
@@ -1098,3 +1160,347 @@ def test_plugin_never_raises_on_unexpected_error(main_module, monkeypatch):
     results = asyncio.run(_collect(plugin, event, "任务"))
     assert results[0].kind == "plain"
     assert results[0].value == "❌ 查询失败，请稍后重试。"
+
+
+def test_official_spirit_events_parse_relative_and_group_windows(
+    daily_module,
+):
+    from astrbot_plugin_sky_free import daily
+
+    bjt = timezone(timedelta(hours=8))
+    preview = _spirit_feed(
+        "preview",
+        (
+            "12月10日丨本周旅行先祖即将到临\n"
+            "本周四早上6:00\n"
+            "记得在本周四早上6:00至下周一中午12:00\n"
+            "与先祖换取喜欢的赠礼哦！"
+        ),
+        datetime(2026, 12, 8, 12, 0, tzinfo=bjt),
+    )
+    arrival = _spirit_feed(
+        "arrival",
+        (
+            "12月10日丨本周旅行先祖到临提醒\n"
+            "先祖正在晨岛踢沙包\n"
+            "记得在本周四早上6:00至下周一中午12:00"
+        ),
+        datetime(2026, 12, 10, 12, 0, tzinfo=bjt),
+        images=("https://example.invalid/tree.png",),
+    )
+    group = _spirit_feed(
+        "group",
+        (
+            "11月19日丨《光·遇》归巢季物品回归\n"
+            "#光遇旅行先祖#\n"
+            "记得在11月19日00:00~12月2日23:59\n"
+            "前往云巢服装店换取心仪的赠礼哦！"
+        ),
+        datetime(2026, 11, 9, 21, 37, tzinfo=bjt),
+    )
+    unrelated = _spirit_feed(
+        "other",
+        (
+            "12月19日丨宴会节\n"
+            "活动时间：12月19日~1月8日\n"
+            "先祖准备了魔法好礼"
+        ),
+        datetime(2026, 12, 15, 12, 0, tzinfo=bjt),
+    )
+    events = daily.parse_dashen_spirit_events(
+        [preview, arrival, group, unrelated]
+    )
+    assert len(events) == 2
+    assert events[0].start == datetime(2026, 11, 19, 0, 0, tzinfo=bjt)
+    assert events[0].end == datetime(2026, 12, 2, 23, 59, tzinfo=bjt)
+    assert events[0].group is True
+    assert events[1].start == datetime(2026, 12, 10, 6, 0, tzinfo=bjt)
+    assert events[1].end == datetime(2026, 12, 14, 12, 0, tzinfo=bjt)
+    assert events[1].group is False
+    assert events[1].images == ("https://example.invalid/tree.png",)
+    assert daily.extract_spirit_location("先祖正在晨岛踢沙包") == "晨岛"
+
+
+def test_spirit_combined_not_in_period_without_details_call(
+    sky_api, monkeypatch
+):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=0)
+    detail_called = False
+
+    async def no_events():
+        return []
+
+    async def unexpected_details(event):
+        nonlocal detail_called
+        detail_called = True
+        return [], [], []
+
+    monkeypatch.setattr(client, "_official_spirit_events", no_events)
+    monkeypatch.setattr(client, "_spirit_details", unexpected_details)
+    result = asyncio.run(client.call(api.resolve_endpoint("复刻")))
+    assert result.text == "目前不在复刻期间"
+    assert result.image is None
+    assert detail_called is False
+
+
+def test_spirit_combined_upcoming_has_second_countdown(
+    sky_api, monkeypatch
+):
+    from astrbot_plugin_sky_free import api, daily
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=daily.BJT)
+    event = daily.SpiritEvent(
+        start=now + timedelta(days=2, hours=3, minutes=4, seconds=5),
+        end=now + timedelta(days=6, hours=9, minutes=4, seconds=5),
+        title="",
+        text="",
+        images=(),
+        post_id="upcoming",
+    )
+    jpeg = _jpeg()
+    client = api.SkyAPI("", cache_ttl=0)
+
+    async def events():
+        return [event]
+
+    async def details(_event):
+        return ["古怪边缘人"], ["晨岛"], ["https://example.invalid/tree.png"]
+
+    async def fake_fetch_image(url, *, params=None, headers=None):
+        assert url == "https://example.invalid/tree.png"
+        return jpeg, "jpg"
+
+    monkeypatch.setattr(api, "now_bjt", lambda: now)
+    monkeypatch.setattr(client, "_official_spirit_events", events)
+    monkeypatch.setattr(client, "_spirit_details", details)
+    monkeypatch.setattr(client, "_fetch_image", fake_fetch_image)
+    result = asyncio.run(client.call(api.resolve_endpoint("复刻")))
+    assert result.image == jpeg
+    assert "当前状态：尚未开始（官方已公布）" in result.text
+    assert "距离复刻时间还有：2天3小时4分5秒" in result.text
+    assert "复刻先祖：古怪边缘人" in result.text
+    assert "所在位置：晨岛" in result.text
+    assert "兑换树：见下图" in result.text
+
+
+def test_spirit_combined_active_has_end_countdown(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api, daily
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=daily.BJT)
+    event = daily.SpiritEvent(
+        start=now - timedelta(hours=2),
+        end=now + timedelta(days=1, hours=2, minutes=3, seconds=4),
+        title="",
+        text="",
+        images=(),
+        post_id="active",
+    )
+    client = api.SkyAPI("", cache_ttl=0)
+
+    async def events():
+        return [event]
+
+    async def details(_event):
+        return ["古怪边缘人"], ["晨岛"], []
+
+    monkeypatch.setattr(api, "now_bjt", lambda: now)
+    monkeypatch.setattr(client, "_official_spirit_events", events)
+    monkeypatch.setattr(client, "_spirit_details", details)
+    result = asyncio.run(client.call(api.resolve_endpoint("复刻")))
+    assert "当前状态：复刻进行中" in result.text
+    assert "复刻倒计时：1天2小时3分4秒" in result.text
+    assert "兑换树：暂未获取" in result.text
+
+
+def test_xjr_returns_multiple_images(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    jpeg = _jpeg()
+
+    async def fake_json(url, *, params=None, headers=None):
+        assert url == api.XJR_API
+        assert params == {"map": "晨岛"}
+        return {
+            "code": 200,
+            "map": "晨岛",
+            "count": 2,
+            "images": [
+                {"url": "https://example.invalid/1.webp"},
+                {"url": "https://example.invalid/2.webp"},
+            ],
+        }
+
+    async def fake_raw(url, *, params=None, headers=None, limit):
+        assert url.startswith("https://example.invalid/")
+        return "image/jpeg", jpeg
+
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    monkeypatch.setattr(client, "_request_raw", fake_raw)
+    result = asyncio.run(
+        client.call(api.resolve_endpoint("小金人"), "晨岛")
+    )
+    assert result.image == jpeg
+    assert result.extra_images == ((jpeg, "jpg"),)
+    assert "地图：晨岛" in result.text
+    assert "共 2 张" in result.text
+
+
+@pytest.mark.parametrize(
+    ("command", "guide_type", "title"),
+    [
+        ("每日代币", "db", "🪙 光遇每日代币"),
+        ("大蜡", "dljz", "🕯 光遇大蜡烛位置"),
+    ],
+)
+def test_qmkjcm_rwt_combined(
+    sky_api, monkeypatch, daily_module, command, guide_type, title
+):
+    from astrbot_plugin_sky_free import api
+
+    today = daily_module.today_bjt()
+    jpeg = _jpeg()
+
+    async def fake_json(url, *, params=None, headers=None):
+        assert url == api.QM_GUIDE_BASE + guide_type + "/"
+        return {
+            "code": 200,
+            "date": today,
+            "status": "normal",
+            "text": "数据正常",
+            "image": "https://example.invalid/item.webp",
+        }
+
+    async def fake_raw(url, *, params=None, headers=None, limit):
+        assert url == "https://example.invalid/item.webp"
+        return "image/jpeg", jpeg
+
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    monkeypatch.setattr(client, "_request_raw", fake_raw)
+    result = asyncio.run(client.call(api.resolve_endpoint(command)))
+    assert result.image == jpeg
+    assert title in result.text
+    assert "见下图" in result.text
+
+
+def test_gycs_uses_qmkjcm_text(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    async def fake_raw(url, *, params=None, headers=None, limit):
+        assert url == api.GYCS_API
+        assert params == {"id": "123456789", "format": "text"}
+        return "text/plain", "光翼等级：10\n已收集：100".encode()
+
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_raw", fake_raw)
+    result = asyncio.run(
+        client.call(api.resolve_endpoint("光翼查询"), "123456789")
+    )
+    assert "光翼等级：10" in result.text
+    assert "已收集：100" in result.text
+    assert "来源" not in result.text
+
+
+def test_gycs_upstream_error_is_hidden(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    async def fake_raw(url, *, params=None, headers=None, limit):
+        return (
+            "text/plain",
+            "连接查询服务失败: Failed to connect".encode(),
+        )
+
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_raw", fake_raw)
+    with pytest.raises(api.SkyError) as excinfo:
+        asyncio.run(
+            client.call(api.resolve_endpoint("光翼查询"), "123456789")
+        )
+    message = str(excinfo.value)
+    assert "暂时不可用" in message
+    assert "Failed to connect" not in message
+
+
+def test_plugin_sends_multiple_result_images(main_module, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    plugin = main_module.SkyFreePlugin(context=object(), config={})
+    event = FakeEvent()
+    jpeg = _jpeg()
+
+    async def fake_call(endpoint, arg=""):
+        return api.APIResult(
+            text="位置图",
+            image=jpeg,
+            ext="jpg",
+            extra_images=((jpeg, "jpg"),),
+        )
+
+    monkeypatch.setattr(plugin.api, "call", fake_call)
+    results = asyncio.run(_collect(plugin, event, "小金人", "晨岛"))
+    assert [item.kind for item in results] == ["plain", "image", "image"]
+    assert len(event.tracked) == 2
+    for item in results[1:]:
+        path = Path(item.value)
+        assert path.is_file()
+        assert path.read_bytes() == jpeg
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def test_spirit_details_falls_back_to_bwiki(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api, daily
+
+    event = daily.SpiritEvent(
+        start=datetime(2026, 12, 10, 6, 0, tzinfo=daily.BJT),
+        end=datetime(2026, 12, 14, 12, 0, tzinfo=daily.BJT),
+        title="",
+        text="",
+        images=(),
+        post_id="bwiki",
+    )
+    wikitext = (
+        "{{复刻项|复刻类型=常规复刻|先祖中文名=古怪边缘人|"
+        "所属地图=晨岛|开始时间=2026/12/10|结束时间=2026/12/14}}"
+    )
+
+    async def fake_json(url, *, params=None, headers=None):
+        if url == api.QM_GUIDE_BASE + "fx/":
+            return {"code": 200, "current": [], "next": [], "history": []}
+        assert url == api.BWIKI_TASK_API
+        if params.get("action") == "parse":
+            return {"parse": {"wikitext": {"*": wikitext}}}
+        if params.get("action") == "query":
+            assert params["aiprefix"] == "古怪边缘人复刻兑换图"
+            return {
+                "query": {
+                    "allimages": [
+                        {
+                            "name": "古怪边缘人复刻兑换图CN.png",
+                            "url": "https://example.invalid/tree.png",
+                        }
+                    ]
+                }
+            }
+        raise AssertionError(params)
+
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    names, maps, images = asyncio.run(client._spirit_details(event))
+    assert names == ["古怪边缘人"]
+    assert maps == ["晨岛"]
+    assert images == ["https://example.invalid/tree.png"]
+
+
+def test_gycs_missing_role_id_is_usage(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=0)
+    with pytest.raises(api.SkyError) as excinfo:
+        asyncio.run(client.call(api.resolve_endpoint("光翼查询"), ""))
+    assert "请提供角色ID" in str(excinfo.value)

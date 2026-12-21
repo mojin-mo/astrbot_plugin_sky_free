@@ -328,3 +328,299 @@ def normalize_tasks(tasks: list[str], canonical: list[str]) -> list[str]:
                 best_title = title
         result.append(best_title if best_ratio >= 0.92 else task)
     return result
+
+
+_CN_WEEKDAY = {"日": 0, "天": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6}
+_SPIRIT_KEYWORDS = (
+    "旅行先祖",
+    "复刻先祖",
+    "先祖复刻",
+    "先祖到临",
+    "先祖到访",
+    "先祖返场",
+    "即将到临",
+    "集结回归",
+    "集体复刻",
+    "集体回归",
+    "先祖再相逢",
+    "物品回归",
+    "先祖回归",
+)
+_GROUP_KEYWORDS = (
+    "集体复刻",
+    "集体回归",
+    "共同回归",
+    "先祖齐聚",
+    "一同回归",
+    "集体到访",
+    "再相逢",
+    "物品回归",
+)
+_SPIRIT_MAPS = (
+    "晨岛",
+    "云野",
+    "雨林",
+    "霞谷",
+    "暮土",
+    "禁阁",
+    "伊甸",
+    "遇境",
+    "云巢",
+    "星光沙漠",
+)
+_WEEKDAY_TIME_RE = re.compile(
+    r"(本周|下周)([日天一二三四五六])"
+    r"(?:早上|上午|中午|下午|晚上)?\s*(\d{1,2})[:：](\d{2})"
+)
+_BARE_WEEKDAY_TIME_RE = re.compile(
+    r"(?<![本下])(?:周|星期)([日天一二三四五六])"
+    r"(?:早上|上午|中午|下午|晚上)?\s*(\d{1,2})[:：](\d{2})"
+)
+_EXPLICIT_RANGE_RE = re.compile(
+    r"(\d{1,2})月(\d{1,2})日\s*(?:(\d{1,2})[:：](\d{2}))?"
+    r"\s*(?:[~～]|至|到)\s*"
+    r"(?:(\d{1,2})月)?(\d{1,2})日\s*(?:(\d{1,2})[:：](\d{2}))?"
+)
+
+
+@dataclass(frozen=True)
+class SpiritEvent:
+    """一条官方复刻公告所给出的时间窗口。"""
+
+    start: datetime
+    end: datetime
+    title: str
+    text: str
+    images: tuple[str, ...]
+    post_id: str
+    group: bool = False
+    published_at: datetime | None = None
+
+
+def extract_spirit_location(text: str) -> str:
+    """从官方文案中提取“先祖正在晨岛……”这类地点线索。"""
+
+    for name in _SPIRIT_MAPS:
+        if name in text:
+            return name
+    match = re.search(
+        r"先祖(?:正)?在([\u4e00-\u9fa5]{2,8}?)(?:踢|噤声|负手|享受|等待|等候|出现|伫立|眺望|徘徊|歇息|而坐|静坐|坐|站|挥手)",
+        text,
+    )
+    return match.group(1) if match else ""
+
+
+def _strip_feed_html(value: str) -> str:
+    text = re.sub(r"<\s*br\s*/?>", "\n", value, flags=re.IGNORECASE)
+    text = re.sub(r"</p>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text).replace("\r", "")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _beijing(ms: object) -> datetime | None:
+    try:
+        stamp = float(ms) / 1000
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return datetime.fromtimestamp(stamp, BJT)
+
+
+def _relative_week_window(
+    text: str, announced_at: datetime
+) -> tuple[datetime, datetime] | None:
+    found = list(_WEEKDAY_TIME_RE.finditer(text))
+    if len(found) < 2:
+        return None
+    first, last = found[0], found[-1]
+    day_start = announced_at.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = day_start - timedelta(days=announced_at.weekday())
+    start = (
+        monday
+        + timedelta(
+            days=(7 if first.group(1) == "下周" else 0)
+            + (int(_CN_WEEKDAY[first.group(2)]) + 6) % 7,
+            hours=int(first.group(3)),
+            minutes=int(first.group(4)),
+        )
+    )
+    end = (
+        monday
+        + timedelta(
+            days=(7 if last.group(1) == "下周" else 0)
+            + (int(_CN_WEEKDAY[last.group(2)]) + 6) % 7,
+            hours=int(last.group(3)),
+            minutes=int(last.group(4)),
+        )
+    )
+    if start < announced_at - timedelta(days=2):
+        start += timedelta(days=7)
+        end += timedelta(days=7)
+    if end <= start:
+        end += timedelta(days=7)
+    return start, end
+
+
+def _bare_week_window(
+    text: str, announced_at: datetime
+) -> tuple[datetime, datetime] | None:
+    found = list(_BARE_WEEKDAY_TIME_RE.finditer(text))
+    if len(found) < 2:
+        return None
+    first, last = found[0], found[-1]
+    day_start = announced_at.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = day_start - timedelta(days=announced_at.weekday())
+    start = monday + timedelta(
+        days=(int(_CN_WEEKDAY[first.group(1)]) + 6) % 7,
+        hours=int(first.group(2)),
+        minutes=int(first.group(3)),
+    )
+    end = monday + timedelta(
+        days=(int(_CN_WEEKDAY[last.group(1)]) + 6) % 7,
+        hours=int(last.group(2)),
+        minutes=int(last.group(3)),
+    )
+    if start < announced_at - timedelta(days=2):
+        start += timedelta(days=7)
+        end += timedelta(days=7)
+    if end <= start:
+        end += timedelta(days=7)
+    return start, end
+
+
+def _explicit_range_window(
+    text: str, announced_at: datetime
+) -> tuple[datetime, datetime] | None:
+    match = _EXPLICIT_RANGE_RE.search(text)
+    if not match:
+        return None
+    sm, sd, sh, smin, em, ed, eh, emin = match.groups()
+    start_month = int(sm)
+    end_month = int(em) if em else start_month
+    start_year = announced_at.year + (1 if start_month < announced_at.month - 6 else 0)
+    end_year = announced_at.year + (1 if end_month < announced_at.month - 6 else 0)
+    if (end_year, end_month, int(ed)) < (start_year, start_month, int(sd)):
+        end_year += 1
+    start = datetime(
+        start_year,
+        start_month,
+        int(sd),
+        int(sh) if sh else 6,
+        int(smin) if smin else 0,
+        tzinfo=BJT,
+    )
+    end = datetime(
+        end_year,
+        end_month,
+        int(ed),
+        int(eh) if eh else 23,
+        int(emin) if emin else 59,
+        tzinfo=BJT,
+    )
+    if end <= start:
+        return None
+    return start, end
+
+
+def parse_spirit_window(
+    text: str, announced_at: datetime
+) -> tuple[datetime, datetime] | None:
+    return (
+        _relative_week_window(text, announced_at)
+        or _bare_week_window(text, announced_at)
+        or _explicit_range_window(text, announced_at)
+    )
+
+
+def _feed_body(raw: dict) -> dict:
+    content = raw.get("content")
+    if isinstance(content, str):
+        stripped = content.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return {"text": content}
+            if isinstance(parsed, dict):
+                body = parsed.get("body")
+                return body if isinstance(body, dict) else parsed
+        return {"text": content}
+    if isinstance(content, dict):
+        body = content.get("body")
+        return body if isinstance(body, dict) else content
+    return {}
+
+
+def parse_dashen_spirit_events(feeds: list[dict]) -> list[SpiritEvent]:
+    """从网易大神官方账号动态中提取复刻公告和精确时间窗口。"""
+
+    events: dict[tuple[datetime, datetime], SpiritEvent] = {}
+    for raw in feeds:
+        if not isinstance(raw, dict):
+            continue
+        body = _feed_body(raw)
+        title = _strip_feed_html(str(body.get("title") or ""))
+        text = _strip_feed_html(
+            "\n".join(
+                part
+                for part in (
+                    str(body.get("text") or ""),
+                    str(body.get("longText") or ""),
+                )
+                if part
+            )
+        )
+        if not text and not title:
+            continue
+        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        image_urls: list[str] = []
+        media = body.get("media")
+        if isinstance(media, list):
+            for item in media:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url")
+                mime = str(item.get("mimeType") or "")
+                if (
+                    isinstance(url, str)
+                    and url.startswith(("https://", "http://"))
+                    and mime.startswith("image/")
+                ):
+                    image_urls.append(url)
+        all_text = "\n".join(part for part in (title, text) if part)
+        if not any(keyword in all_text for keyword in _SPIRIT_KEYWORDS):
+            continue
+        published_at = _beijing(
+            raw.get("createTime")
+            or (raw.get("record") or {}).get("createTime")
+        )
+        if published_at is None:
+            continue
+        window = parse_spirit_window(all_text, published_at)
+        if window is None:
+            continue
+        start, end = window
+        group = (
+            (end - start) > timedelta(days=8)
+            or any(keyword in all_text for keyword in _GROUP_KEYWORDS)
+        )
+        event = SpiritEvent(
+            start=start,
+            end=end,
+            title=title or first_line,
+            text=text,
+            images=tuple(image_urls),
+            post_id=str(raw.get("id") or ""),
+            group=group,
+            published_at=published_at,
+        )
+        key = (start, end)
+        existing = events.get(key)
+        if existing is None or (
+            published_at
+            and (existing.published_at is None or published_at >= existing.published_at)
+        ):
+            events[key] = event
+    return sorted(events.values(), key=lambda item: item.start)
