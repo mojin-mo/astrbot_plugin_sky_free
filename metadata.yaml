@@ -1,8 +1,8 @@
 name: astrbot_plugin_sky_free
 display_name: 光遇小助手
-desc: 聚合查询光遇免费功能：每日任务、每日代币、季蜡/大蜡烛位置、每日魔法、小金人、红石、复刻、活动、倒计时、服务器状态、公告与光翼查询。
+desc: 聚合查询光遇免费功能：每日任务、明日任务、每日代币、季蜡/大蜡烛位置、每日魔法、小金人、红石、复刻、活动、倒计时、服务器状态、公告与光翼查询。
 short_desc: "光遇小助手：光遇免费功能查询，OneBot / QQ 官方 / 个人微信可用。"
-version: "v0.2.4-beta"
+version: "v0.2.4"
 author: 墨墨
 support_platforms:
   - aiocqhttp

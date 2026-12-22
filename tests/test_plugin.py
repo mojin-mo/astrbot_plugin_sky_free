@@ -149,7 +149,7 @@ def test_metadata_and_config_are_minimal():
     # 覆盖安装兼容：名称、目录和配置键保持不变。
     assert metadata["name"] == "astrbot_plugin_sky_free"
     assert ROOT.name == metadata["name"]
-    assert metadata["version"] == "v0.2.4-beta"
+    assert metadata["version"] == "v0.2.4"
     assert metadata["display_name"] == "光遇小助手"
     assert metadata["author"] == "墨墨"
     assert metadata["astrbot_version"] == ">=4.29.3,<5"
@@ -168,7 +168,6 @@ def test_metadata_and_config_are_minimal():
     version_heading = f"## {metadata['version']}"
     assert version_heading in changelog
     current_section = changelog.split(version_heading, 1)[1].split("\n## ", 1)[0]
-    assert "### 修复" in current_section
     assert "### 新增" in current_section
 
 
@@ -186,8 +185,8 @@ def test_plugin_logging_uses_astrbot_logger():
 def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
     from astrbot_plugin_sky_free import api
 
-    assert api.VERSION == "v0.2.4-beta"
-    assert len(api.ENDPOINTS) == 14
+    assert api.VERSION == "v0.2.4"
+    assert len(api.ENDPOINTS) == 15
     ids = [endpoint.id for endpoint in api.ENDPOINTS]
     assert len(ids) == len(set(ids))
 
@@ -200,6 +199,7 @@ def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
 
     assert [e.id for e in api.ENDPOINTS if not e.needs_key] == [
         "daily",
+        "tomorrow",
         "tokens",
         "candle_image",
         "bigcandle_image",
@@ -219,8 +219,9 @@ def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
         if endpoint.kind == "image"
     )
     assert api.resolve_endpoint("1").id == "daily"
-    assert api.resolve_endpoint("14").id == "wings"
-    assert api.resolve_endpoint("15") is None
+    assert api.resolve_endpoint("2").id == "tomorrow"
+    assert api.resolve_endpoint("15").id == "wings"
+    assert api.resolve_endpoint("16") is None
     assert api.resolve_endpoint("季蜡") is None
     assert api.resolve_endpoint("任务图") is None
     assert api.resolve_endpoint("季蜡图").id == "candle_image"
@@ -234,15 +235,25 @@ def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
     assert api.resolve_endpoint("小金人").id == "xjr"
     assert api.resolve_endpoint("光翼查询").id == "gycs"
     assert api.resolve_endpoint("复刻").id == "ts_image"
+    assert api.resolve_endpoint("明日").id == "tomorrow"
+    assert api.resolve_endpoint("明天").id == "tomorrow"
+    assert api.resolve_endpoint("明日任务").id == "tomorrow"
+    assert api.resolve_endpoint("每日任务") is api.resolve_endpoint("每日")
+    assert api.resolve_endpoint("明日任务") is api.resolve_endpoint("明日")
     assert api.resolve_endpoint("活动") is api.resolve_endpoint("活动日历图")
     assert api.resolve_endpoint("任务") is api.resolve_endpoint("每日")
     assert api.resolve_endpoint("old-not-an-id") is None
     assert api.resolve_endpoint("接口") is None
 
     catalog = api.catalog_text()
-    assert "共 14 个" in catalog
+    assert "共 15 个" in catalog
     assert "光遇小助手" in catalog
     assert ".光遇小助手" not in catalog
+    assert "明日任务" in catalog
+    assert "1. 每日任务" in catalog
+    assert "2. 明日任务" in catalog
+    assert "/光遇 每日任务" in api.help_text()
+    assert "/光遇 明日任务" in api.help_text()
     assert "季蜡/大蜡位置" not in catalog
     assert "季蜡/大蜡位置" not in api.help_text()
     assert "需 Key" in catalog
@@ -638,6 +649,7 @@ def test_daily_merges_text_and_image_from_current_article(
     result = asyncio.run(client.call(api.resolve_endpoint("每日")))
     assert result.image == jpeg
     assert result.ext == "jpg"
+    assert "光遇每日任务" in result.text
     assert "1. 与蝴蝶在蝴蝶平原一起飞翔" in result.text
     assert "2. 在荧光小菇旁恢复能量" in result.text
     assert "3. 向一位朋友招手" in result.text
@@ -1039,7 +1051,7 @@ def test_plugin_dispatch(main_module, monkeypatch):
 
     catalog_results = asyncio.run(_collect(plugin, event))
     assert catalog_results[0].kind == "plain"
-    assert "共 14 个" in catalog_results[0].value
+    assert "共 15 个" in catalog_results[0].value
     assert "来源" not in catalog_results[0].value
     assert "接口" not in catalog_results[0].value
     assert calls == []
@@ -1074,7 +1086,19 @@ def test_plugin_dispatch(main_module, monkeypatch):
 
     called = asyncio.run(_collect(plugin, event, "每日"))
     assert calls[-1] == ("daily", "")
-    assert "每日:" in called[0].value
+    assert "每日任务:" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "明日"))
+    assert calls[-1] == ("tomorrow", "")
+    assert "明日任务:" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "每日任务"))
+    assert calls[-1] == ("daily", "")
+    assert "每日任务:" in called[0].value
+
+    called = asyncio.run(_collect(plugin, event, "明日任务"))
+    assert calls[-1] == ("tomorrow", "")
+    assert "明日任务:" in called[0].value
 
     called = asyncio.run(_collect(plugin, event, "每日代币"))
     assert calls[-1] == ("tokens", "")
@@ -1259,7 +1283,6 @@ def test_spirit_combined_upcoming_has_second_countdown(
         images=(),
         post_id="upcoming",
     )
-    jpeg = _jpeg()
     client = api.SkyAPI("", cache_ttl=0)
 
     async def events():
@@ -1268,20 +1291,30 @@ def test_spirit_combined_upcoming_has_second_countdown(
     async def details(_event):
         return ["古怪边缘人"], ["晨岛"], ["https://example.invalid/tree.png"]
 
+    async def weibo_images(_event):
+        return ["https://example.invalid/weibo.png"]
+
     async def fake_fetch_image(url, *, params=None, headers=None):
+        if url == "https://example.invalid/weibo.png":
+            return b"weibo", "jpg"
         assert url == "https://example.invalid/tree.png"
-        return jpeg, "jpg"
+        return b"tree", "jpg"
 
     monkeypatch.setattr(api, "now_bjt", lambda: now)
     monkeypatch.setattr(client, "_official_spirit_events", events)
     monkeypatch.setattr(client, "_spirit_details", details)
+    monkeypatch.setattr(
+        client, "_weibo_announcement_images", weibo_images
+    )
     monkeypatch.setattr(client, "_fetch_image", fake_fetch_image)
     result = asyncio.run(client.call(api.resolve_endpoint("复刻")))
-    assert result.image == jpeg
+    assert result.image == b"weibo"
+    assert result.extra_images == ((b"tree", "jpg"),)
     assert "当前状态：尚未开始（官方已公布）" in result.text
     assert "距离复刻时间还有：2天3小时4分5秒" in result.text
     assert "复刻先祖：古怪边缘人" in result.text
     assert "所在位置：晨岛" in result.text
+    assert "先祖公布图：见下图" in result.text
     assert "兑换树：见下图" in result.text
 
 
@@ -1305,13 +1338,62 @@ def test_spirit_combined_active_has_end_countdown(sky_api, monkeypatch):
     async def details(_event):
         return ["古怪边缘人"], ["晨岛"], []
 
+    async def unexpected_weibo(_event):
+        raise AssertionError("进行中的复刻不应读取微博公布图")
+
     monkeypatch.setattr(api, "now_bjt", lambda: now)
     monkeypatch.setattr(client, "_official_spirit_events", events)
     monkeypatch.setattr(client, "_spirit_details", details)
+    monkeypatch.setattr(
+        client, "_weibo_announcement_images", unexpected_weibo
+    )
     result = asyncio.run(client.call(api.resolve_endpoint("复刻")))
     assert "当前状态：复刻进行中" in result.text
     assert "复刻倒计时：1天2小时3分4秒" in result.text
     assert "兑换树：暂未获取" in result.text
+
+
+def test_weibo_spirit_images_match_official_announcement(sky_api):
+    from astrbot_plugin_sky_free import api, daily
+
+    event = daily.SpiritEvent(
+        start=datetime(2026, 12, 24, 6, 0, tzinfo=daily.BJT),
+        end=datetime(2026, 12, 28, 12, 0, tzinfo=daily.BJT),
+        title="",
+        text="",
+        images=(),
+        post_id="weibo-test",
+    )
+    image = "https://wx4.sinaimg.cn/mw2000/example.jpg"
+    payload = {
+        "ok": 1,
+        "data": {
+            "cards": [
+                {
+                    "mblog": {
+                        "mid": "1",
+                        "created_at": "Tue Dec 22 12:00:00 +0800 2026",
+                        "text": (
+                            "#光遇# #光遇旅行先祖# 红狐面具，热情蹦跳 "
+                            "本周四早上6:00 下一位旅行先祖 即将抵达天空王国啦~ "
+                            "记得在本周四早上6:00至下周一中午12:00 与先祖换取喜欢的赠礼哦！"
+                        ),
+                        "pics": [{"large": {"url": image}}],
+                    }
+                }
+            ]
+        },
+    }
+    assert api._weibo_spirit_images(payload, event) == [image]
+    other_event = daily.SpiritEvent(
+        start=datetime(2026, 12, 25, 6, 0, tzinfo=daily.BJT),
+        end=event.end,
+        title="",
+        text="",
+        images=(),
+        post_id="weibo-other",
+    )
+    assert api._weibo_spirit_images(payload, other_event) == []
 
 
 def test_xjr_returns_multiple_images(sky_api, monkeypatch):
@@ -1504,3 +1586,109 @@ def test_gycs_missing_role_id_is_usage(sky_api, monkeypatch):
     with pytest.raises(api.SkyError) as excinfo:
         asyncio.run(client.call(api.resolve_endpoint("光翼查询"), ""))
     assert "请提供角色ID" in str(excinfo.value)
+
+
+def test_tomorrow_tasks_returns_tomorrow_and_today(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api, daily
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=daily.BJT)
+
+    async def fake_json(url, *, params=None, headers=None):
+        assert url == api.QM_TOMORROW_TASKS_URL
+        return {
+            "code": 200,
+            "msg": "success",
+            "data": {
+                "task_list": [
+                    {
+                        "date": "2026-12-22",
+                        "quest_id": "today-1",
+                        "quest_cn": "今日任务一",
+                    },
+                    {
+                        "date": "2026-12-22",
+                        "quest_id": "today-2",
+                        "quest_cn": "今日任务二",
+                    },
+                    {
+                        "date": "2026-12-23",
+                        "quest_id": "tomorrow-1",
+                        "quest_cn": "明日任务一",
+                    },
+                    {
+                        "date": "2026-12-23",
+                        "quest_id": "tomorrow-2",
+                        "quest_cn": "明日任务二",
+                    },
+                    {
+                        "date": "2026-12-24",
+                        "quest_id": "later",
+                        "quest_cn": "后天任务",
+                    },
+                ]
+            },
+        }
+
+    monkeypatch.setattr(api, "now_bjt", lambda: now)
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    result = asyncio.run(client.call(api.resolve_endpoint("明日")))
+    assert "🌙 光遇明日任务" in result.text
+    assert result.image is None
+    assert "明日（2026-12-23）" in result.text
+    assert "1. 明日任务一" in result.text
+    assert "2. 明日任务二" in result.text
+    assert "今日（2026-12-22）" in result.text
+    assert "1. 今日任务一" in result.text
+    assert "2. 今日任务二" in result.text
+    assert "后天任务" not in result.text
+    assert "http" not in result.text
+    assert "来源" not in result.text
+
+
+def test_tomorrow_tasks_requires_tomorrow_entries(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api, daily
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=daily.BJT)
+
+    async def fake_json(url, *, params=None, headers=None):
+        return {
+            "code": 200,
+            "msg": "success",
+            "data": {
+                "task_list": [
+                    {
+                        "date": "2026-12-22",
+                        "quest_id": "today",
+                        "quest_cn": "今日任务",
+                    }
+                ]
+            },
+        }
+
+    monkeypatch.setattr(api, "now_bjt", lambda: now)
+    client = api.SkyAPI("", cache_ttl=0)
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    with pytest.raises(api.SkyError) as excinfo:
+        asyncio.run(client.call(api.resolve_endpoint("明日任务")))
+    assert "明日任务尚未更新" in str(excinfo.value)
+
+
+def test_readme_documents_all_endpoint_aliases(sky_api):
+    from astrbot_plugin_sky_free import api
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## 别名", 1)[1].split("\n## ", 1)[0]
+    for endpoint in api.ENDPOINTS:
+        line = next(
+            (
+                item
+                for item in section.splitlines()
+                if item.startswith(f"- {endpoint.title}")
+            ),
+            "",
+        )
+        assert line, endpoint.title
+        assert f"ID：`{endpoint.id}`" in line
+        for alias in endpoint.aliases:
+            assert f"`{alias}`" in line, (endpoint.title, alias)

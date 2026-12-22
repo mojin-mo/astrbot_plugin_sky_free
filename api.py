@@ -13,7 +13,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
@@ -32,6 +32,7 @@ from .daily import (
     now_bjt,
     parse_dashen_spirit_events,
     parse_event_text,
+    parse_spirit_window,
     parse_task_article,
     today_bjt,
     zone_article_candidates,
@@ -42,7 +43,7 @@ try:  # AstrBot 自带 Pillow；缺少时保留原图格式，不影响查询。
 except ImportError:  # pragma: no cover - 标准化环境中会安装 Pillow
     Image = None
 
-VERSION = "v0.2.4-beta"
+VERSION = "v0.2.4"
 T1QQ_BASE = "https://api.t1qq.com/api/sky/"
 NE_STATUS_URL = "https://live-queue-sky-merge.game.163.com/queue?type=json"
 NE_WINGS_URL = "https://s.166.net/config/ds_yy_02/ma75_wing_wings.json"
@@ -62,9 +63,14 @@ NINE_GAME_NEWS_URL = "https://a.9game.cn/skygy/news_1.html"
 BWIKI_TASK_API = "https://wiki.biligame.com/sky/api.php"
 XJR_API = QM_BASE + "/api/gy/xjr/"
 GYCS_API = QM_BASE + "/api/gy/gycs/"
+QM_TOMORROW_TASKS_URL = QM_BASE + "/api/gy_mr_rw/"
 DASHEN_FEED_URL = "https://inf.ds.163.com/v1/web/feed/basic/getSomeOneFeeds"
 DASHEN_OFFICIAL_UID = "154db622a20e4327ac277bc35d4f2e76"
 DASHEN_FEED_TYPES = "1,2,3,4,6,7,10,11"
+WEIBO_OFFICIAL_UID = "6355968578"
+WEIBO_VISITOR_ENTRY_URL = "https://visitor.passport.weibo.cn/visitor/visitor"
+WEIBO_VISITOR_GENERATE_URL = "https://visitor.passport.weibo.cn/visitor/genvisitor2"
+WEIBO_MOBILE_INDEX_URL = "https://m.weibo.cn/api/container/getIndex"
 
 SPIRIT_MAPS = (
     "晨岛",
@@ -117,8 +123,16 @@ DASHEN_HEADERS = {
     "User-Agent": DESKTOP_UA,
     "Accept": "application/json,text/plain,*/*",
 }
+WEIBO_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
+)
+WEIBO_IMAGE_HEADERS = {
+    "User-Agent": WEIBO_USER_AGENT,
+    "Referer": "https://weibo.com/",
+}
 
-USER_AGENT = "AstrBot-SkyFree/0.2.4-beta"
+USER_AGENT = "AstrBot-SkyFree/0.2.4"
 CACHE_TTL = 300.0
 REQUEST_TIMEOUT = 25.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -161,7 +175,7 @@ class APIResult:
 ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint(
         "daily",
-        "每日",
+        "每日任务",
         (
             "每日",
             "今日",
@@ -176,6 +190,14 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "both",
         False,
         "daily_combined",
+    ),
+    Endpoint(
+        "tomorrow",
+        "明日任务",
+        ("明日", "明天", "明日任务", "明日每日", "tomorrow", "mrw"),
+        "text",
+        False,
+        "tomorrow_tasks",
     ),
     Endpoint(
         "tokens",
@@ -371,7 +393,8 @@ def help_text() -> str:
         "/光遇              查看全部功能\n"
         "/光遇 <名称或编号> 直接调用\n"
         "/光遇 帮助         查看本说明\n\n"
-        "/光遇 每日         每日任务文字 + 今日任务图\n"
+        "/光遇 每日任务     每日任务文字 + 今日任务图\n"
+        "/光遇 明日任务     明日任务文字（含今日任务）\n"
         "/光遇 每日代币     每日代币获取方式\n"
         "/光遇 每日魔法     每日魔法文字 + 魔法图\n"
         "/光遇 小金人 <地图> 小金人位置图\n"
@@ -898,6 +921,169 @@ def _spirit_entries(payload: object) -> list[dict[str, Any]]:
     return entries
 
 
+_WEIBO_MONTHS = {
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "may": 5,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
+}
+_WEIBO_SPIRIT_KEYWORDS = (
+    "旅行先祖",
+    "复刻先祖",
+    "先祖复刻",
+    "先祖到临",
+    "先祖回归",
+    "先祖返场",
+    "集体复刻",
+    "物品回归",
+    "先祖",
+)
+_WEIBO_REQUEST_ID_RE = re.compile(
+    r"\bvar\s+request_id\s*=\s*[\"']([^\"']+)[\"']\s*;"
+)
+_WEIBO_RETURN_URL_RE = re.compile(
+    r"\bvar\s+return_url\s*=\s*[\"']([^\"']+)[\"']\s*;"
+)
+
+
+def _parse_weibo_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    match = re.match(
+        r"[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+"
+        r"(\d{2}):(\d{2}):(\d{2})\s+([+-])(\d{2})(\d{2})\s+(\d{4})",
+        value.strip(),
+    )
+    if match is None:
+        return None
+    month = _WEIBO_MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    offset = timedelta(
+        hours=int(match.group(7)), minutes=int(match.group(8))
+    )
+    if match.group(6) == "-":
+        offset = -offset
+    return datetime(
+        int(match.group(9)),
+        month,
+        int(match.group(2)),
+        int(match.group(3)),
+        int(match.group(4)),
+        int(match.group(5)),
+        tzinfo=timezone(offset),
+    ).astimezone(BJT)
+
+
+def _iter_weibo_mblogs(payload: object):
+    if not isinstance(payload, dict):
+        return
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return
+    seen: set[str] = set()
+
+    def walk(value: object):
+        if isinstance(value, dict):
+            mblog = value.get("mblog")
+            if isinstance(mblog, dict):
+                marker = str(mblog.get("mid") or mblog.get("id") or "")
+                if marker not in seen:
+                    seen.add(marker)
+                    yield mblog
+            for key in ("card_group", "cards"):
+                items = value.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        yield from walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from walk(item)
+
+    cards = data.get("cards")
+    if isinstance(cards, list):
+        for card in cards:
+            yield from walk(card)
+
+
+def _weibo_image_url(item: object) -> str:
+    if isinstance(item, str):
+        return item if item.startswith(("https://", "http://")) else ""
+    if not isinstance(item, dict):
+        return ""
+    for key in ("large", "original", "bmiddle", "thumbnail", "url"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            url = value.get("url") or value.get("secure_url")
+            if isinstance(url, str) and url.startswith(("https://", "http://")):
+                return url
+        elif isinstance(value, str) and value.startswith(
+            ("https://", "http://")
+        ):
+            return value
+    return ""
+
+
+def _weibo_post_images(mblog: dict[str, Any]) -> list[str]:
+    images: list[str] = []
+    pics = mblog.get("pics")
+    if isinstance(pics, list):
+        for pic in pics:
+            url = _weibo_image_url(pic)
+            if url and url not in images:
+                images.append(url)
+    mix = mblog.get("mix_media_info")
+    if isinstance(mix, dict):
+        items = mix.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                url = _weibo_image_url(item.get("data"))
+                if url and url not in images:
+                    images.append(url)
+    return images
+
+
+def _weibo_spirit_images(
+    payload: object, event: SpiritEvent
+) -> list[str]:
+    candidates: list[tuple[datetime, list[str]]] = []
+    for mblog in _iter_weibo_mblogs(payload):
+        text = _clean_text(str(mblog.get("text") or ""))
+        if not text or not any(
+            keyword in text for keyword in _WEIBO_SPIRIT_KEYWORDS
+        ):
+            continue
+        published = _parse_weibo_time(str(mblog.get("created_at") or ""))
+        if published is None or published > event.start:
+            continue
+        window = parse_spirit_window(text, published)
+        if window is None:
+            continue
+        start, end = window
+        if (
+            start.date() != event.start.date()
+            or end.date() != event.end.date()
+        ):
+            continue
+        images = _weibo_post_images(mblog)
+        if images:
+            candidates.append((published, images))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def _wiki_date(value: str) -> datetime | None:
     text = value.strip().replace("/", "-")
     for pattern in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
@@ -944,6 +1130,7 @@ class SkyAPI:
         self._session: aiohttp.ClientSession | None = None
         self._canonical_tasks: list[str] = []
         self._canonical_at = 0.0
+        self._weibo_cookie: str | None = None
 
     async def close(self) -> None:
         session, self._session = self._session, None
@@ -993,6 +1180,8 @@ class SkyAPI:
             return APIResult(text=render_t1qq(endpoint.id, data))
         if handler == "daily_combined":
             return await self._daily_combined()
+        if handler == "tomorrow_tasks":
+            return await self._tomorrow_tasks()
         if handler == "qmkjcm_rwt":
             return await self._qmkjcm_rwt_combined(endpoint)
         if handler == "qmkjcm_gycs":
@@ -1443,6 +1632,177 @@ class SkyAPI:
                 maps.append(location)
         return names, maps, images
 
+    async def _weibo_visitor_cookie(self) -> str:
+        if self._weibo_cookie:
+            return self._weibo_cookie
+        session = self._get_session()
+        base_headers = {
+            "User-Agent": WEIBO_USER_AGENT,
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        params = {
+            "entry": "sinawap",
+            "a": "enter",
+            "url": "https://m.weibo.cn/",
+            "domain": ".weibo.cn",
+            "sudaref": "",
+            "ua": "php-sso_sdk_client-0.6.36",
+            "_rand": f"{time.time():.16f}",
+        }
+        try:
+            async with session.get(
+                WEIBO_VISITOR_ENTRY_URL,
+                params=params,
+                headers={
+                    **base_headers,
+                    "Accept": "text/html,application/xhtml+xml",
+                },
+            ) as response:
+                if response.status != 200:
+                    raise SkyError("官方微博暂时无法读取，请稍后重试。")
+                text = await response.text()
+        except SkyError:
+            raise
+        except (TimeoutError, aiohttp.ClientError):
+            raise SkyError("官方微博暂时无法读取，请稍后重试。") from None
+        request_match = _WEIBO_REQUEST_ID_RE.search(text)
+        return_match = _WEIBO_RETURN_URL_RE.search(text)
+        if request_match is None or return_match is None:
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        request_id = request_match.group(1)
+        return_url = return_match.group(1)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        if not return_url.startswith("https://m.weibo.cn"):
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        form = {
+            "cb": "visitor_gray_callback",
+            "ver": "",
+            "request_id": request_id,
+            "tid": "",
+            "from": "weibo",
+            "webdriver": "false",
+            "rid": str(int(time.time() * 1000)),
+            "return_url": return_url,
+        }
+        try:
+            async with session.post(
+                WEIBO_VISITOR_GENERATE_URL,
+                data=form,
+                headers={
+                    **base_headers,
+                    "Accept": "text/javascript,application/javascript,*/*;q=0.1",
+                },
+            ) as response:
+                if response.status != 200:
+                    raise SkyError("官方微博暂时无法读取，请稍后重试。")
+                script = await response.text()
+        except SkyError:
+            raise
+        except (TimeoutError, aiohttp.ClientError):
+            raise SkyError("官方微博暂时无法读取，请稍后重试。") from None
+        start = script.find("{")
+        end = script.rfind("}")
+        if start < 0 or end <= start:
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        try:
+            payload = json.loads(script[start : end + 1])
+        except ValueError:
+            raise SkyError("官方微博暂时无法读取，请稍后重试。") from None
+        if (
+            not isinstance(payload, dict)
+            or str(payload.get("retcode")) != "20000000"
+        ):
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        data = payload.get("data")
+        sub = data.get("sub") if isinstance(data, dict) else None
+        if not isinstance(sub, str) or not sub:
+            raise SkyError("官方微博暂时无法读取，请稍后重试。")
+        subp = data.get("subp") if isinstance(data, dict) else ""
+        cookie = f"SUB={sub}; SUBP={subp}" if subp else f"SUB={sub}"
+        self._weibo_cookie = cookie
+        return cookie
+
+    async def _weibo_timeline_page(self, page: int) -> dict[str, Any]:
+        last_error: SkyError | None = None
+        for _ in range(2):
+            cookie = await self._weibo_visitor_cookie()
+            headers = {
+                "User-Agent": WEIBO_USER_AGENT,
+                "Accept": "application/json",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": f"https://m.weibo.cn/u/{WEIBO_OFFICIAL_UID}",
+                "Cookie": cookie,
+            }
+            try:
+                payload = await self._request_json(
+                    WEIBO_MOBILE_INDEX_URL,
+                    params={
+                        "containerid": f"107603{WEIBO_OFFICIAL_UID}",
+                        "page": str(page),
+                    },
+                    headers=headers,
+                )
+            except SkyError as exc:
+                last_error = exc
+                self._weibo_cookie = None
+                continue
+            if isinstance(payload, dict) and str(payload.get("ok")) == "1":
+                return payload
+            last_error = SkyError("官方微博暂时无法读取，请稍后重试。")
+            self._weibo_cookie = None
+        raise last_error or SkyError("官方微博暂时无法读取，请稍后重试。")
+
+    async def _weibo_announcement_images(
+        self, event: SpiritEvent
+    ) -> list[str]:
+        for page in (1, 2):
+            try:
+                payload = await self._weibo_timeline_page(page)
+            except SkyError:
+                break
+            images = _weibo_spirit_images(payload, event)
+            if images:
+                return images
+        return []
+
+    async def _fetch_spirit_images(
+        self, urls: list[str], *, limit: int = 8
+    ) -> list[tuple[bytes, str]]:
+        fetched: list[tuple[bytes, str]] = []
+        seen: set[str] = set()
+        for url in urls:
+            if len(fetched) >= limit:
+                break
+            if (
+                not isinstance(url, str)
+                or not url.startswith(("https://", "http://"))
+                or url in seen
+            ):
+                continue
+            seen.add(url)
+            if "sinaimg.cn" in url or "weibo" in url:
+                header_options = (
+                    WEIBO_IMAGE_HEADERS,
+                    QMKJCM_IMAGE_HEADERS,
+                    BWIKI_HEADERS,
+                )
+            else:
+                header_options = (
+                    QMKJCM_IMAGE_HEADERS,
+                    BWIKI_HEADERS,
+                    WEIBO_IMAGE_HEADERS,
+                )
+            for headers in header_options:
+                try:
+                    fetched.append(
+                        await self._fetch_image(url, headers=headers)
+                    )
+                    break
+                except SkyError:
+                    continue
+        return fetched
+
     async def _spirit_combined(self) -> APIResult:
         events = await self._official_spirit_events()
         now = now_bjt()
@@ -1454,26 +1814,31 @@ class SkyAPI:
             event = min(upcoming, key=lambda item: (item.start, item.end))
         else:
             return APIResult(text="目前不在复刻期间")
-        names, maps, image_urls = await self._spirit_details(event)
-        fetched: list[tuple[bytes, str]] = []
-        for url in image_urls[:8]:
-            try:
-                fetched.append(
-                    await self._fetch_image(
-                        url, headers=QMKJCM_IMAGE_HEADERS
-                    )
-                )
-            except SkyError:
-                try:
-                    fetched.append(
-                        await self._fetch_image(url, headers=BWIKI_HEADERS)
-                    )
-                except SkyError:
-                    continue
+        names, maps, tree_urls = await self._spirit_details(event)
+        running = event.start <= now < event.end
+        announce_fetched: list[tuple[bytes, str]] = []
+        tree_fetched: list[tuple[bytes, str]] = []
+        if running:
+            tree_fetched = await self._fetch_spirit_images(tree_urls)
+            fetched = tree_fetched
+        else:
+            announce_urls = await self._weibo_announcement_images(event)
+            if not announce_urls:
+                announce_urls = [
+                    url
+                    for url in event.images
+                    if isinstance(url, str)
+                    and url.startswith(("https://", "http://"))
+                ]
+            announce_fetched = await self._fetch_spirit_images(announce_urls)
+            remaining = max(0, 8 - len(announce_fetched))
+            tree_fetched = await self._fetch_spirit_images(
+                tree_urls, limit=remaining
+            )
+            fetched = announce_fetched + tree_fetched
         now = now_bjt()
         if now >= event.end:
             return APIResult(text="目前不在复刻期间")
-        running = event.start <= now < event.end
         lines = [
             "复刻先祖：" + ("、".join(names) if names else "官方已公布"),
             "所在位置：" + ("、".join(maps) if maps else "官方公告未注明"),
@@ -1484,6 +1849,7 @@ class SkyAPI:
                 [
                     "当前状态：复刻进行中",
                     "复刻倒计时：" + _format_countdown(event.end - now),
+                    "兑换树：" + ("见下图" if tree_fetched else "暂未获取"),
                 ]
             )
         else:
@@ -1491,9 +1857,11 @@ class SkyAPI:
                 [
                     "当前状态：尚未开始（官方已公布）",
                     "距离复刻时间还有：" + _format_countdown(event.start - now),
+                    "先祖公布图："
+                    + ("见下图" if announce_fetched else "暂未获取"),
+                    "兑换树：" + ("见下图" if tree_fetched else "暂未获取"),
                 ]
             )
-        lines.append("兑换树：" + ("见下图" if fetched else "暂未获取"))
         first_data = fetched[0][0] if fetched else None
         first_ext = fetched[0][1] if fetched else "jpg"
         return APIResult(
@@ -1787,7 +2155,7 @@ class SkyAPI:
             f"{index}. {task}" for index, task in enumerate(tasks, 1)
         )
         return _finish(
-            f"🕯 光遇每日 · {moment.month}月{moment.day}日", body
+            f"🕯 光遇每日任务 · {moment.month}月{moment.day}日", body
         )
 
     async def _daily_combined(self) -> APIResult:
@@ -1805,6 +2173,57 @@ class SkyAPI:
         if not text and image is None:
             raise SkyError("今日任务内容尚未更新，请稍后重试。")
         return APIResult(text=text, image=image, ext=ext)
+
+    async def _tomorrow_tasks(self) -> APIResult:
+        payload = await self._request_json(
+            QM_TOMORROW_TASKS_URL, headers=QMKJCM_HEADERS
+        )
+        if not isinstance(payload, dict):
+            raise SkyError("明日任务返回格式异常。")
+        if str(payload.get("code")) != "200":
+            self._raise_api_error(payload)
+        data = payload.get("data")
+        task_list = (
+            data.get("task_list")
+            if isinstance(data, dict)
+            else payload.get("task_list")
+        )
+        if not isinstance(task_list, list):
+            raise SkyError("明日任务没有返回有效内容。")
+        now = now_bjt()
+        today = now.strftime("%Y-%m-%d")
+        tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+        grouped: dict[str, list[str]] = {}
+        for item in task_list:
+            if not isinstance(item, dict):
+                continue
+            day = str(item.get("date") or "").strip()[:10]
+            if day not in (today, tomorrow):
+                continue
+            task = _inline(item.get("quest_cn"))
+            if not task or task in grouped.setdefault(day, []):
+                continue
+            grouped[day].append(task)
+        tomorrow_tasks = grouped.get(tomorrow, [])
+        if not tomorrow_tasks:
+            raise SkyError("明日任务尚未更新，请稍后重试。")
+        blocks = [
+            f"明日（{tomorrow}）\n"
+            + "\n".join(
+                f"{index}. {task}"
+                for index, task in enumerate(tomorrow_tasks, 1)
+            )
+        ]
+        today_tasks = grouped.get(today, [])
+        if today_tasks:
+            blocks.append(
+                f"今日（{today}）\n"
+                + "\n".join(
+                    f"{index}. {task}"
+                    for index, task in enumerate(today_tasks, 1)
+                )
+            )
+        return APIResult(text=_finish("🌙 光遇明日任务", "\n\n".join(blocks)))
 
     async def _request_json(
         self,
