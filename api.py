@@ -43,7 +43,7 @@ try:  # AstrBot 自带 Pillow；缺少时保留原图格式，不影响查询。
 except ImportError:  # pragma: no cover - 标准化环境中会安装 Pillow
     Image = None
 
-VERSION = "v0.2.4"
+VERSION = "v0.2.5"
 T1QQ_BASE = "https://api.t1qq.com/api/sky/"
 NE_STATUS_URL = "https://live-queue-sky-merge.game.163.com/queue?type=json"
 NE_WINGS_URL = "https://s.166.net/config/ds_yy_02/ma75_wing_wings.json"
@@ -132,7 +132,7 @@ WEIBO_IMAGE_HEADERS = {
     "Referer": "https://weibo.com/",
 }
 
-USER_AGENT = "AstrBot-SkyFree/0.2.4"
+USER_AGENT = "AstrBot-SkyFree/0.2.5"
 CACHE_TTL = 300.0
 REQUEST_TIMEOUT = 25.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -190,14 +190,6 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "both",
         False,
         "daily_combined",
-    ),
-    Endpoint(
-        "tomorrow",
-        "明日任务",
-        ("明日", "明天", "明日任务", "明日每日", "tomorrow", "mrw"),
-        "text",
-        False,
-        "tomorrow_tasks",
     ),
     Endpoint(
         "tokens",
@@ -393,8 +385,7 @@ def help_text() -> str:
         "/光遇              查看全部功能\n"
         "/光遇 <名称或编号> 直接调用\n"
         "/光遇 帮助         查看本说明\n\n"
-        "/光遇 每日任务     每日任务文字 + 今日任务图\n"
-        "/光遇 明日任务     明日任务文字（含今日任务）\n"
+        "/光遇 每日任务     今日任务 + 明日任务 + 今日任务图\n"
         "/光遇 每日代币     每日代币获取方式\n"
         "/光遇 每日魔法     每日魔法文字 + 魔法图\n"
         "/光遇 小金人 <地图> 小金人位置图\n"
@@ -1084,6 +1075,49 @@ def _weibo_spirit_images(
     return candidates[0][1]
 
 
+def _weibo_tree_search_images(
+    payload: object,
+    ancestor: str,
+    event: SpiritEvent,
+    now: datetime,
+) -> list[str]:
+    candidates: list[tuple[datetime, str]] = []
+    earliest = event.start - timedelta(days=21)
+    latest = now + timedelta(days=1)
+    for mblog in _iter_weibo_mblogs(payload):
+        text = _clean_text(str(mblog.get("text") or ""))
+        if not text or ancestor not in text:
+            continue
+        if "兑换图" not in text and "兑换树" not in text:
+            continue
+        published = _parse_weibo_time(str(mblog.get("created_at") or ""))
+        if published is None or not (earliest <= published <= latest):
+            continue
+        images = _weibo_post_images(mblog)
+        if not images:
+            continue
+        index: int | None = None
+        for match in re.finditer(r"(?:兑换图|兑换树)", text):
+            prefix = text[max(0, match.start() - 50) : match.start()]
+            found = list(
+                re.finditer(r"(?:图|p)\s*(\d{1,2})", prefix, re.IGNORECASE)
+            )
+            if found:
+                try:
+                    index = int(found[-1].group(1))
+                except ValueError:
+                    index = None
+                break
+        if index is not None and 1 <= index <= len(images):
+            candidates.append((published, images[index - 1]))
+        elif len(images) == 1:
+            candidates.append((published, images[0]))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [candidates[0][1]]
+
+
 def _wiki_date(value: str) -> datetime | None:
     text = value.strip().replace("/", "-")
     for pattern in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
@@ -1180,8 +1214,6 @@ class SkyAPI:
             return APIResult(text=render_t1qq(endpoint.id, data))
         if handler == "daily_combined":
             return await self._daily_combined()
-        if handler == "tomorrow_tasks":
-            return await self._tomorrow_tasks()
         if handler == "qmkjcm_rwt":
             return await self._qmkjcm_rwt_combined(endpoint)
         if handler == "qmkjcm_gycs":
@@ -1723,7 +1755,9 @@ class SkyAPI:
         self._weibo_cookie = cookie
         return cookie
 
-    async def _weibo_timeline_page(self, page: int) -> dict[str, Any]:
+    async def _weibo_index_json(
+        self, params: dict[str, str], *, referer: str
+    ) -> dict[str, Any]:
         last_error: SkyError | None = None
         for _ in range(2):
             cookie = await self._weibo_visitor_cookie()
@@ -1731,16 +1765,13 @@ class SkyAPI:
                 "User-Agent": WEIBO_USER_AGENT,
                 "Accept": "application/json",
                 "Accept-Language": "zh-CN,zh;q=0.9",
-                "Referer": f"https://m.weibo.cn/u/{WEIBO_OFFICIAL_UID}",
+                "Referer": referer,
                 "Cookie": cookie,
             }
             try:
                 payload = await self._request_json(
                     WEIBO_MOBILE_INDEX_URL,
-                    params={
-                        "containerid": f"107603{WEIBO_OFFICIAL_UID}",
-                        "page": str(page),
-                    },
+                    params=params,
                     headers=headers,
                 )
             except SkyError as exc:
@@ -1752,6 +1783,37 @@ class SkyAPI:
             last_error = SkyError("官方微博暂时无法读取，请稍后重试。")
             self._weibo_cookie = None
         raise last_error or SkyError("官方微博暂时无法读取，请稍后重试。")
+
+    async def _weibo_timeline_page(self, page: int) -> dict[str, Any]:
+        return await self._weibo_index_json(
+            {
+                "containerid": f"107603{WEIBO_OFFICIAL_UID}",
+                "page": str(page),
+            },
+            referer=f"https://m.weibo.cn/u/{WEIBO_OFFICIAL_UID}",
+        )
+
+    async def _weibo_tree_images(
+        self, event: SpiritEvent, names: list[str]
+    ) -> list[str]:
+        now = now_bjt()
+        for name in names[:3]:
+            if not name:
+                continue
+            try:
+                payload = await self._weibo_index_json(
+                    {
+                        "containerid": f"100103type=1&q={name} 复刻",
+                        "page_type": "searchall",
+                    },
+                    referer="https://m.weibo.cn/",
+                )
+            except SkyError:
+                break
+            images = _weibo_tree_search_images(payload, name, event, now)
+            if images:
+                return images
+        return []
 
     async def _weibo_announcement_images(
         self, event: SpiritEvent
@@ -1816,6 +1878,8 @@ class SkyAPI:
             return APIResult(text="目前不在复刻期间")
         names, maps, tree_urls = await self._spirit_details(event)
         running = event.start <= now < event.end
+        if running and not tree_urls and names:
+            tree_urls = await self._weibo_tree_images(event, names)
         announce_fetched: list[tuple[bytes, str]] = []
         tree_fetched: list[tuple[bytes, str]] = []
         if running:
@@ -2170,11 +2234,45 @@ class SkyAPI:
             image, ext = await self._daily_image()
         except SkyError:
             image = None
+        today_tasks: list[str] = []
+        tomorrow_date = ""
+        tomorrow_tasks: list[str] = []
+        try:
+            _today_date, today_tasks, tomorrow_date, tomorrow_tasks = (
+                await self._task_days()
+            )
+        except SkyError:
+            pass
+        if not text and today_tasks:
+            moment = now_bjt()
+            body = "\n".join(
+                f"{index}. {task}"
+                for index, task in enumerate(today_tasks, 1)
+            )
+            text = _finish(
+                f"🕯 光遇每日任务 · {moment.month}月{moment.day}日", body
+            )
+        if tomorrow_tasks:
+            block = f"明日（{tomorrow_date}）\n" + "\n".join(
+                f"{index}. {task}"
+                for index, task in enumerate(tomorrow_tasks, 1)
+            )
+            if text:
+                lines = text.splitlines()
+                title = lines[0] if lines else "🕯 光遇每日任务"
+                body = "\n".join(lines[1:]).strip()
+                text = _finish(
+                    title, f"{body}\n\n{block}" if body else block
+                )
+            else:
+                text = _finish("🕯 光遇每日任务", block)
         if not text and image is None:
             raise SkyError("今日任务内容尚未更新，请稍后重试。")
         return APIResult(text=text, image=image, ext=ext)
 
-    async def _tomorrow_tasks(self) -> APIResult:
+    async def _task_days(
+        self,
+    ) -> tuple[str, list[str], str, list[str]]:
         payload = await self._request_json(
             QM_TOMORROW_TASKS_URL, headers=QMKJCM_HEADERS
         )
@@ -2204,26 +2302,12 @@ class SkyAPI:
             if not task or task in grouped.setdefault(day, []):
                 continue
             grouped[day].append(task)
-        tomorrow_tasks = grouped.get(tomorrow, [])
-        if not tomorrow_tasks:
-            raise SkyError("明日任务尚未更新，请稍后重试。")
-        blocks = [
-            f"明日（{tomorrow}）\n"
-            + "\n".join(
-                f"{index}. {task}"
-                for index, task in enumerate(tomorrow_tasks, 1)
-            )
-        ]
-        today_tasks = grouped.get(today, [])
-        if today_tasks:
-            blocks.append(
-                f"今日（{today}）\n"
-                + "\n".join(
-                    f"{index}. {task}"
-                    for index, task in enumerate(today_tasks, 1)
-                )
-            )
-        return APIResult(text=_finish("🌙 光遇明日任务", "\n\n".join(blocks)))
+        return (
+            today,
+            grouped.get(today, []),
+            tomorrow,
+            grouped.get(tomorrow, []),
+        )
 
     async def _request_json(
         self,
