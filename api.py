@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import html
 import io
 import json
@@ -13,7 +15,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import aiohttp
@@ -32,6 +34,7 @@ from .daily import (
     now_bjt,
     parse_dashen_spirit_events,
     parse_event_text,
+    parse_shard_times,
     parse_spirit_window,
     parse_task_article,
     today_bjt,
@@ -43,7 +46,7 @@ try:  # AstrBot 自带 Pillow；缺少时保留原图格式，不影响查询。
 except ImportError:  # pragma: no cover - 标准化环境中会安装 Pillow
     Image = None
 
-VERSION = "v0.2.5"
+VERSION = "v0.2.6"
 T1QQ_BASE = "https://api.t1qq.com/api/sky/"
 NE_STATUS_URL = "https://live-queue-sky-merge.game.163.com/queue?type=json"
 NE_WINGS_URL = "https://s.166.net/config/ds_yy_02/ma75_wing_wings.json"
@@ -64,6 +67,7 @@ BWIKI_TASK_API = "https://wiki.biligame.com/sky/api.php"
 XJR_API = QM_BASE + "/api/gy/xjr/"
 GYCS_API = QM_BASE + "/api/gy/gycs/"
 QM_TOMORROW_TASKS_URL = QM_BASE + "/api/gy_mr_rw/"
+QM_VERSION_NOTICE_URL = QM_BASE + "/api/gy/appgg/"
 DASHEN_FEED_URL = "https://inf.ds.163.com/v1/web/feed/basic/getSomeOneFeeds"
 DASHEN_OFFICIAL_UID = "154db622a20e4327ac277bc35d4f2e76"
 DASHEN_FEED_TYPES = "1,2,3,4,6,7,10,11"
@@ -132,7 +136,7 @@ WEIBO_IMAGE_HEADERS = {
     "Referer": "https://weibo.com/",
 }
 
-USER_AGENT = "AstrBot-SkyFree/0.2.5"
+USER_AGENT = "AstrBot-SkyFree/0.2.6"
 CACHE_TTL = 300.0
 REQUEST_TIMEOUT = 25.0
 MAX_JSON_BYTES = 2 * 1024 * 1024
@@ -141,6 +145,8 @@ MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_TEXT_LENGTH = 1500
 MAX_CACHE_ENTRIES = 64
 CANONICAL_TASKS_TTL = 12 * 3600.0
+_TIMEOUT_EXCEPTIONS = (TimeoutError, asyncio.TimeoutError)
+_NETWORK_EXCEPTIONS = (*_TIMEOUT_EXCEPTIONS, aiohttp.ClientError)
 
 
 class SkyError(Exception):
@@ -169,6 +175,27 @@ class APIResult:
     image: bytes | None = None
     ext: str = "jpg"
     extra_images: tuple[tuple[bytes, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class AnnouncementUpdate:
+    """最新一条官方公告及其日期与内容指纹。"""
+
+    title: str
+    body: str
+    fingerprint: str
+    today: str
+    official_date: str
+    text: str
+
+
+@dataclass(frozen=True)
+class ShardPushInfo:
+    """当天落石数据；time_text 为可解析的场次开始时刻。"""
+
+    has_event: bool
+    text: str
+    times: tuple[str, ...] = ()
 
 
 # 按展示顺序排列；序号即 /光遇 <序号> 使用的编号。
@@ -396,7 +423,14 @@ def help_text() -> str:
         "/光遇 公告 [live|pc|qa] 官方公告\n"
         "/光遇 光翼查询 <ID> 光翼查询\n"
         "/光遇 光翼         光翼统计\n"
-        "/光遇 倒计时       季节倒计时（需 Key）"
+        "/光遇 倒计时       季节倒计时（需 Key）\n\n"
+        "推送管理（仅 AstrBot 管理员，当前会话生效）\n"
+        "/开启每日任务推送  /关闭每日任务推送\n"
+        "/开启老奶奶干饭提醒  /关闭老奶奶干饭提醒\n"
+        "/开启献祭刷新提醒  /关闭献祭刷新提醒\n"
+        "/开启碎石提醒  /关闭碎石提醒\n"
+        "/开启公告推送  /关闭公告推送\n"
+        "/光遇推送状态"
     )
 
 
@@ -532,6 +566,20 @@ def _lines(value: Any) -> list[str]:
                 result.extend(_lines(item))
         return result
     return []
+
+
+def _multiline_text(value: Any) -> str:
+    """保留换行的文本读取，供需要逐行整理的上游字段使用。"""
+
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return _clean_text(value)
+    if isinstance(value, (list, dict)):
+        return "\n".join(_lines(value))
+    if isinstance(value, (int, float)):
+        return str(value)
+    return ""
 
 
 _KEY_LABELS = {
@@ -767,19 +815,78 @@ def normalize_channel(arg: str) -> tuple[str, str]:
     return _CHANNELS[token]
 
 
-def render_notice(data: Any, channel_label: str) -> str:
+def parse_notice_date(value: str, today: datetime) -> date | None:
+    """从公告标题或版本记录中提取日期，缺年份时取离今天最近的年份。"""
+
+    text = _inline(value)
+    if not text:
+        return None
+    full = re.search(
+        r"(\d{4})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?",
+        text,
+    )
+    if full:
+        try:
+            return date(int(full.group(1)), int(full.group(2)), int(full.group(3)))
+        except ValueError:
+            return None
+    partial = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日", text)
+    if partial is None:
+        return None
+    month, day = int(partial.group(1)), int(partial.group(2))
+    base = today.date() if isinstance(today, datetime) else today
+    candidates: list[date] = []
+    for year in (base.year - 1, base.year, base.year + 1):
+        try:
+            candidates.append(date(year, month, day))
+        except ValueError:
+            continue
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: abs((item - base).days))
+
+
+def _notice_title_body(data: Any) -> tuple[str, str]:
     if not isinstance(data, dict):
         raise SkyError("官方公告返回格式异常。")
     title = _inline(data.get("Title")) or "光遇官方公告"
     content = ""
     for key in ("NeteaseMessage", "OtherChannelMessage", "message", "content"):
-        content = _clean_text(data.get(key))
+        content = _multiline_text(data.get(key))
         if content:
             break
     if not content:
         content = "（公告正文为空）"
+    return title, content
+
+
+def notice_fingerprint(data: Any) -> str:
+    """公告标题或正文任意字段变化都会产生不同指纹。"""
+
+    if not isinstance(data, dict):
+        raise SkyError("官方公告返回格式异常。")
+    payload = json.dumps(
+        data, ensure_ascii=False, sort_keys=True, default=str
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def render_notice(
+    data: Any,
+    channel_label: str,
+    *,
+    today: str = "",
+    official_date: str = "",
+) -> str:
+    title, content = _notice_title_body(data)
+    lines = [title]
+    if today:
+        lines.append(f"今日日期：{today}")
+    if official_date:
+        lines.append(f"官方公告日期：{official_date}")
+    lines.append(content)
     return _finish(
-        f"📣 光遇官方公告 · {channel_label}", f"{title}\n{content}"
+        f"📣 光遇官方公告 · {channel_label}", "\n".join(lines)
     )
 
 
@@ -1182,7 +1289,7 @@ class SkyAPI:
 
     async def call(self, endpoint: Endpoint, arg: str = "") -> APIResult:
         arg = (arg or "").strip()
-        cache_arg = arg.lower() if endpoint.id == "announcements" else ""
+        cache_arg = arg.lower()
         cache_key = (endpoint.id, cache_arg, today_bjt())
         now = time.monotonic()
         cache_enabled = bool(self._cache_ttl) and endpoint.id != "ts_image"
@@ -1241,9 +1348,61 @@ class SkyAPI:
             return APIResult(text=_render_wings(data))
         if handler == "netease_notice":
             channel, label = normalize_channel(arg)
-            data = await self._request_json(NE_NOTICE_URL.format(channel=channel))
-            return APIResult(text=render_notice(data, label))
+            data = await self.fetch_notice(channel)
+            today, official = await self.announcement_dates(data)
+            return APIResult(
+                text=render_notice(
+                    data, label, today=today, official_date=official
+                )
+            )
         raise SkyError("未支持的功能类型。")
+
+    async def fetch_notice(self, channel: str = "live") -> dict[str, Any]:
+        data = await self._request_json(NE_NOTICE_URL.format(channel=channel))
+        if not isinstance(data, dict):
+            raise SkyError("官方公告返回格式异常。")
+        return data
+
+    async def _version_notice_date(self, today: datetime) -> date | None:
+        try:
+            payload = await self._request_json(
+                QM_VERSION_NOTICE_URL, headers=QMKJCM_HEADERS
+            )
+        except SkyError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if str(payload.get("code", "200")) != "200":
+            return None
+        return parse_notice_date(str(payload.get("date") or ""), today)
+
+    async def announcement_dates(
+        self, data: Any, now: datetime | None = None
+    ) -> tuple[str, str]:
+        moment = now or now_bjt()
+        title, _ = _notice_title_body(data)
+        published = parse_notice_date(title, moment)
+        if published is None:
+            published = await self._version_notice_date(moment)
+        return (
+            moment.strftime("%Y-%m-%d"),
+            published.isoformat() if published else "未知",
+        )
+
+    async def live_announcement(self) -> AnnouncementUpdate:
+        data = await self.fetch_notice("live")
+        title, body = _notice_title_body(data)
+        today, official = await self.announcement_dates(data)
+        return AnnouncementUpdate(
+            title=title,
+            body=body,
+            fingerprint=notice_fingerprint(data),
+            today=today,
+            official_date=official,
+            text=render_notice(
+                data, "正式服", today=today, official_date=official
+            ),
+        )
 
     def _require_key(self) -> str:
         if not self.key:
@@ -1252,16 +1411,22 @@ class SkyAPI:
             )
         return self.key
 
-    def _raise_api_error(self, data: dict[str, Any]) -> None:
+    def _raise_api_error(
+        self, data: dict[str, Any], *, keyed: bool = True
+    ) -> None:
         code = data.get("code")
         if str(code) in ("401", "403"):
-            raise SkyError(
-                "免费 Key 无效或未开通。请在 AstrBot 后台的插件配置中核对 "
-                "t1qq_key。"
-            )
+            if keyed:
+                raise SkyError(
+                    "免费 Key 无效或未开通。请在 AstrBot 后台的插件配置中核对 "
+                    "t1qq_key。"
+                )
+            raise SkyError("上游接口暂时无法访问，请稍后重试。")
         message = _inline(data.get("msg")) or "上游返回错误"
         if self.key:
             message = message.replace(self.key, "***")
+        if code is None:
+            raise SkyError(f"查询失败：{message[:100]}")
         raise SkyError(f"查询失败（code {code}）：{message[:100]}")
 
     async def _t1qq_json(self, endpoint: Endpoint) -> dict[str, Any]:
@@ -1280,7 +1445,9 @@ class SkyAPI:
         params: dict[str, str] = dict(endpoint.params)
         if use_key:
             params["key"] = self._require_key()
-        return await self._fetch_image(T1QQ_BASE + endpoint.path, params=params)
+        return await self._fetch_image(
+            T1QQ_BASE + endpoint.path, params=params, keyed=True
+        )
 
     async def _fetch_image(
         self,
@@ -1288,6 +1455,7 @@ class SkyAPI:
         *,
         params: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
+        keyed: bool = False,
     ) -> tuple[bytes, str]:
         last_error: SkyError | None = None
         for _ in range(2):  # 上游偶尔在 HTTP 200 下返回被截断的图片，完整性问题重试一次
@@ -1308,8 +1476,8 @@ class SkyAPI:
                 if isinstance(payload, dict):
                     code = payload.get("code")
                     if code is not None and str(code) != "200":
-                        self._raise_api_error(payload)
-            last_error = SkyError("上游没有返回图片，请稍后重试或检查 Key 权限。")
+                        self._raise_api_error(payload, keyed=keyed)
+            last_error = SkyError("上游没有返回图片，请稍后重试。")
             break
         raise last_error or SkyError("上游没有返回图片，请稍后重试。")
 
@@ -1327,7 +1495,7 @@ class SkyAPI:
             if not isinstance(payload, dict):
                 raise SkyError("今日图源返回格式异常。")
             if str(payload.get("code")) != "200":
-                self._raise_api_error(payload)
+                self._raise_api_error(payload, keyed=False)
             if str(payload.get("date") or "") != today:
                 raise SkyError("今日图源尚未更新到今天的日期。")
             status = str(payload.get("status") or "")
@@ -1372,11 +1540,11 @@ class SkyAPI:
             if not isinstance(payload, dict):
                 raise SkyError("今日图源返回格式异常。")
             if str(payload.get("code")) != "200":
-                self._raise_api_error(payload)
+                self._raise_api_error(payload, keyed=False)
             if str(payload.get("date") or "") != today:
                 raise SkyError("今日图源尚未更新到今天的日期。")
             status = str(payload.get("status") or "")
-            raw_text = _inline(payload.get("text"))
+            raw_text = _multiline_text(payload.get("text"))
             body = ""
             if raw_text and raw_text not in {"数据正常", "正常", "ok", "OK"}:
                 body = clean_schedule_text(raw_text)
@@ -1434,11 +1602,12 @@ class SkyAPI:
         if not isinstance(payload, dict):
             raise SkyError("小金人位置图返回格式异常。")
         if str(payload.get("code")) != "200":
-            self._raise_api_error(payload)
+            self._raise_api_error(payload, keyed=False)
         raw_images = payload.get("images")
         if not isinstance(raw_images, list):
             raise SkyError("小金人位置图没有返回图片。")
         fetched: list[tuple[bytes, str]] = []
+        deadline = time.monotonic() + 30.0
         for item in raw_images[:10]:
             if not isinstance(item, dict):
                 continue
@@ -1447,12 +1616,20 @@ class SkyAPI:
                 ("https://", "http://")
             ):
                 continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 fetched.append(
-                    await self._fetch_image(
-                        image_url, headers=QMKJCM_IMAGE_HEADERS
+                    await asyncio.wait_for(
+                        self._fetch_image(
+                            image_url, headers=QMKJCM_IMAGE_HEADERS
+                        ),
+                        timeout=remaining,
                     )
                 )
+            except _TIMEOUT_EXCEPTIONS:
+                break
             except SkyError:
                 continue
         if not fetched:
@@ -1695,7 +1872,7 @@ class SkyAPI:
                 text = await response.text()
         except SkyError:
             raise
-        except (TimeoutError, aiohttp.ClientError):
+        except _NETWORK_EXCEPTIONS:
             raise SkyError("官方微博暂时无法读取，请稍后重试。") from None
         request_match = _WEIBO_REQUEST_ID_RE.search(text)
         return_match = _WEIBO_RETURN_URL_RE.search(text)
@@ -1731,7 +1908,7 @@ class SkyAPI:
                 script = await response.text()
         except SkyError:
             raise
-        except (TimeoutError, aiohttp.ClientError):
+        except _NETWORK_EXCEPTIONS:
             raise SkyError("官方微博暂时无法读取，请稍后重试。") from None
         start = script.find("{")
         end = script.rfind("}")
@@ -1829,10 +2006,15 @@ class SkyAPI:
         return []
 
     async def _fetch_spirit_images(
-        self, urls: list[str], *, limit: int = 8
+        self,
+        urls: list[str],
+        *,
+        limit: int = 8,
+        budget_seconds: float = 45.0,
     ) -> list[tuple[bytes, str]]:
         fetched: list[tuple[bytes, str]] = []
         seen: set[str] = set()
+        deadline = time.monotonic() + budget_seconds
         for url in urls:
             if len(fetched) >= limit:
                 break
@@ -1856,13 +2038,23 @@ class SkyAPI:
                     WEIBO_IMAGE_HEADERS,
                 )
             for headers in header_options:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
                     fetched.append(
-                        await self._fetch_image(url, headers=headers)
+                        await asyncio.wait_for(
+                            self._fetch_image(url, headers=headers),
+                            timeout=remaining,
+                        )
                     )
+                    break
+                except _TIMEOUT_EXCEPTIONS:
                     break
                 except SkyError:
                     continue
+            if time.monotonic() >= deadline:
+                break
         return fetched
 
     async def _spirit_combined(self) -> APIResult:
@@ -1951,7 +2143,7 @@ class SkyAPI:
         if not isinstance(payload, dict):
             raise SkyError("每日魔法返回格式异常。")
         if payload.get("code") is not None and str(payload.get("code")) != "200":
-            self._raise_api_error(payload)
+            self._raise_api_error(payload, keyed=False)
         return payload
 
     async def _qmkjcm_magic_text(self, endpoint: Endpoint) -> str:
@@ -2124,27 +2316,45 @@ class SkyAPI:
         if not isinstance(payload, dict):
             raise SkyError("活动文字返回格式异常。")
         if str(payload.get("code")) != "200":
-            self._raise_api_error(payload)
+            self._raise_api_error(payload, keyed=False)
         if str(payload.get("date") or "") != today_bjt():
             raise SkyError("活动文字尚未更新到今天的日期。")
-        text = clean_schedule_text(str(payload.get("text") or ""))
+        text = clean_schedule_text(_multiline_text(payload.get("text")))
         if not text:
             raise SkyError("活动文字暂无内容。")
         return text
 
+    async def _qmkjcm_shard_payload(self) -> dict[str, Any]:
+        payload = await self._request_json(
+            QM_GUIDE_BASE + "lsd/", headers=QMKJCM_HEADERS
+        )
+        if not isinstance(payload, dict):
+            raise SkyError("红石文字返回格式异常。")
+        if str(payload.get("code")) != "200":
+            self._raise_api_error(payload, keyed=False)
+        if str(payload.get("date") or "") != today_bjt():
+            raise SkyError("红石内容尚未更新到今天的日期。")
+        return payload
+
+    async def shard_push_info(self) -> ShardPushInfo:
+        payload = await self._qmkjcm_shard_payload()
+        status = str(payload.get("status") or "")
+        body = clean_shard_text(_multiline_text(payload.get("text")))
+        if status in {"no_event", "empty", "ended"} or not body:
+            return ShardPushInfo(has_event=False, text="")
+        if "今日无落石" in body:
+            return ShardPushInfo(has_event=False, text="")
+        return ShardPushInfo(
+            has_event=True,
+            text=_finish("🪨 光遇红石", body),
+            times=tuple(parse_shard_times(body)),
+        )
+
     async def _shard_combined(self, endpoint: Endpoint) -> APIResult:
         last_error: SkyError | None = None
         try:
-            payload = await self._request_json(
-                QM_GUIDE_BASE + "lsd/", headers=QMKJCM_HEADERS
-            )
-            if not isinstance(payload, dict):
-                raise SkyError("红石文字返回格式异常。")
-            if str(payload.get("code")) != "200":
-                self._raise_api_error(payload)
-            if str(payload.get("date") or "") != today_bjt():
-                raise SkyError("红石内容尚未更新到今天的日期。")
-            text = clean_shard_text(str(payload.get("text") or ""))
+            payload = await self._qmkjcm_shard_payload()
+            text = clean_shard_text(_multiline_text(payload.get("text")))
             if not text:
                 raise SkyError("红石内容暂无文字说明。")
             image: bytes | None = None
@@ -2222,18 +2432,16 @@ class SkyAPI:
             f"🕯 光遇每日任务 · {moment.month}月{moment.day}日", body
         )
 
-    async def _daily_combined(self) -> APIResult:
+    async def _daily_text_merged(self) -> tuple[str, bool]:
+        """返回今日任务文字（含明日）以及是否已取得今日内容。"""
+
         text = ""
+        has_today = False
         try:
             text = await self._daily_text()
+            has_today = bool(text)
         except SkyError:
             pass
-        image: bytes | None = None
-        ext = "jpg"
-        try:
-            image, ext = await self._daily_image()
-        except SkyError:
-            image = None
         today_tasks: list[str] = []
         tomorrow_date = ""
         tomorrow_tasks: list[str] = []
@@ -2252,6 +2460,7 @@ class SkyAPI:
             text = _finish(
                 f"🕯 光遇每日任务 · {moment.month}月{moment.day}日", body
             )
+            has_today = True
         if tomorrow_tasks:
             block = f"明日（{tomorrow_date}）\n" + "\n".join(
                 f"{index}. {task}"
@@ -2266,6 +2475,22 @@ class SkyAPI:
                 )
             else:
                 text = _finish("🕯 光遇每日任务", block)
+        return text, has_today
+
+    async def daily_text_for_push(self) -> str:
+        text, has_today = await self._daily_text_merged()
+        if not text or not has_today:
+            raise SkyError("今日任务文字尚未更新，请稍后重试。")
+        return text
+
+    async def _daily_combined(self) -> APIResult:
+        text, _ = await self._daily_text_merged()
+        image: bytes | None = None
+        ext = "jpg"
+        try:
+            image, ext = await self._daily_image()
+        except SkyError:
+            image = None
         if not text and image is None:
             raise SkyError("今日任务内容尚未更新，请稍后重试。")
         return APIResult(text=text, image=image, ext=ext)
@@ -2279,7 +2504,7 @@ class SkyAPI:
         if not isinstance(payload, dict):
             raise SkyError("明日任务返回格式异常。")
         if str(payload.get("code")) != "200":
-            self._raise_api_error(payload)
+            self._raise_api_error(payload, keyed=False)
         data = payload.get("data")
         task_list = (
             data.get("task_list")
@@ -2359,7 +2584,7 @@ class SkyAPI:
                 return response.headers.get("Content-Type", ""), bytes(body)
         except SkyError:
             raise
-        except TimeoutError:
+        except _TIMEOUT_EXCEPTIONS:
             logger.warning("光遇功能请求超时。")
             raise SkyError("请求超时，请稍后重试。") from None
         except aiohttp.ClientError:

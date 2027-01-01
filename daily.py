@@ -287,6 +287,35 @@ def clean_shard_text(text: str) -> str:
     return "\n".join(lines)
 
 
+_SHARD_RANGE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})[:：](\d{2})\s*[-–—~～至到]\s*"
+    r"(\d{1,2})[:：](\d{2})(?!\d)"
+)
+_SHARD_TIME_RE = re.compile(r"(?<!\d)(\d{1,2})[:：](\d{2})(?!\d)")
+
+
+def parse_shard_times(text: str) -> list[str]:
+    """提取落石场次的开始时刻；无法确认时宁可为空，不猜测时刻表。"""
+
+    def valid(hour: str, minute: str) -> str | None:
+        h, m = int(hour), int(minute)
+        if not (0 <= h <= 23 and 0 <= m <= 59):
+            return None
+        return f"{h:02d}:{m:02d}"
+
+    starts: list[str] = []
+    for match in _SHARD_RANGE_RE.finditer(text or ""):
+        value = valid(match.group(1), match.group(2))
+        if value and value not in starts:
+            starts.append(value)
+    if not starts:
+        for match in _SHARD_TIME_RE.finditer(text or ""):
+            value = valid(match.group(1), match.group(2))
+            if value and value not in starts:
+                starts.append(value)
+    return sorted(starts)
+
+
 def canonical_task_titles(wikitext: str) -> list[str]:
     """从 BWiki 的 ``{{任务|图标|任务名}}`` 中提取规范任务名。"""
 
@@ -421,11 +450,29 @@ def _strip_feed_html(value: str) -> str:
 def _beijing(ms: object) -> datetime | None:
     try:
         stamp = float(ms) / 1000
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if stamp <= 0:
         return None
-    return datetime.fromtimestamp(stamp, BJT)
+    try:
+        return datetime.fromtimestamp(stamp, BJT)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _safe_datetime(
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+) -> datetime | None:
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    try:
+        return datetime(year, month, day, hour, minute, tzinfo=BJT)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _relative_week_window(
@@ -437,23 +484,26 @@ def _relative_week_window(
     first, last = found[0], found[-1]
     day_start = announced_at.replace(hour=0, minute=0, second=0, microsecond=0)
     monday = day_start - timedelta(days=announced_at.weekday())
-    start = (
-        monday
-        + timedelta(
-            days=(7 if first.group(1) == "下周" else 0)
-            + (int(_CN_WEEKDAY[first.group(2)]) + 6) % 7,
-            hours=int(first.group(3)),
-            minutes=int(first.group(4)),
-        )
+    start_hour, start_minute = int(first.group(3)), int(first.group(4))
+    end_hour, end_minute = int(last.group(3)), int(last.group(4))
+    if not (
+        0 <= start_hour <= 23
+        and 0 <= start_minute <= 59
+        and 0 <= end_hour <= 23
+        and 0 <= end_minute <= 59
+    ):
+        return None
+    start = monday + timedelta(
+        days=(7 if first.group(1) == "下周" else 0)
+        + (int(_CN_WEEKDAY[first.group(2)]) + 6) % 7,
+        hours=start_hour,
+        minutes=start_minute,
     )
-    end = (
-        monday
-        + timedelta(
-            days=(7 if last.group(1) == "下周" else 0)
-            + (int(_CN_WEEKDAY[last.group(2)]) + 6) % 7,
-            hours=int(last.group(3)),
-            minutes=int(last.group(4)),
-        )
+    end = monday + timedelta(
+        days=(7 if last.group(1) == "下周" else 0)
+        + (int(_CN_WEEKDAY[last.group(2)]) + 6) % 7,
+        hours=end_hour,
+        minutes=end_minute,
     )
     if start < announced_at - timedelta(days=2):
         start += timedelta(days=7)
@@ -472,15 +522,24 @@ def _bare_week_window(
     first, last = found[0], found[-1]
     day_start = announced_at.replace(hour=0, minute=0, second=0, microsecond=0)
     monday = day_start - timedelta(days=announced_at.weekday())
+    start_hour, start_minute = int(first.group(2)), int(first.group(3))
+    end_hour, end_minute = int(last.group(2)), int(last.group(3))
+    if not (
+        0 <= start_hour <= 23
+        and 0 <= start_minute <= 59
+        and 0 <= end_hour <= 23
+        and 0 <= end_minute <= 59
+    ):
+        return None
     start = monday + timedelta(
         days=(int(_CN_WEEKDAY[first.group(1)]) + 6) % 7,
-        hours=int(first.group(2)),
-        minutes=int(first.group(3)),
+        hours=start_hour,
+        minutes=start_minute,
     )
     end = monday + timedelta(
         days=(int(_CN_WEEKDAY[last.group(1)]) + 6) % 7,
-        hours=int(last.group(2)),
-        minutes=int(last.group(3)),
+        hours=end_hour,
+        minutes=end_minute,
     )
     if start < announced_at - timedelta(days=2):
         start += timedelta(days=7)
@@ -503,22 +562,22 @@ def _explicit_range_window(
     end_year = announced_at.year + (1 if end_month < announced_at.month - 6 else 0)
     if (end_year, end_month, int(ed)) < (start_year, start_month, int(sd)):
         end_year += 1
-    start = datetime(
+    start = _safe_datetime(
         start_year,
         start_month,
         int(sd),
         int(sh) if sh else 6,
         int(smin) if smin else 0,
-        tzinfo=BJT,
     )
-    end = datetime(
+    end = _safe_datetime(
         end_year,
         end_month,
         int(ed),
         int(eh) if eh else 23,
         int(emin) if emin else 59,
-        tzinfo=BJT,
     )
+    if start is None or end is None:
+        return None
     if end <= start:
         return None
     return start, end

@@ -33,6 +33,18 @@ def _install_astrbot_stubs() -> None:
     class AstrMessageEvent:
         pass
 
+    class MessageChain:
+        def __init__(self, chain=None):
+            self.chain = list(chain or [])
+
+        def message(self, text):
+            self.chain.append(("plain", text))
+            return self
+
+    class PermissionType:
+        ADMIN = "admin"
+        MEMBER = "member"
+
     class Filter:
         @staticmethod
         def command(name, alias=None):
@@ -43,6 +55,16 @@ def _install_astrbot_stubs() -> None:
 
             return decorator
 
+        @staticmethod
+        def permission_type(permission_type):
+            def decorator(function):
+                function.__permission_type__ = permission_type
+                return function
+
+            return decorator
+
+    Filter.PermissionType = PermissionType
+
     class Context:
         pass
 
@@ -51,8 +73,22 @@ def _install_astrbot_stubs() -> None:
             self.context = context
             self.config = config
             self.logger = logging.getLogger("astrbot.test")
+            self._kv: dict = {}
+
+        async def get_kv_data(self, key, default):
+            return self._kv.get(key, default)
+
+        async def put_kv_data(self, key, value):
+            self._kv[key] = value
+
+        async def initialize(self):
+            pass
+
+        async def terminate(self):
+            pass
 
     event_mod.AstrMessageEvent = AstrMessageEvent
+    event_mod.MessageChain = MessageChain
     event_mod.filter = Filter
     star_mod.Context = Context
     star_mod.Star = Star
@@ -73,8 +109,18 @@ class FakeResult:
 
 
 class FakeEvent:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        admin: bool = True,
+        origin: str = "group:test:1",
+    ):
         self.tracked: list[str] = []
+        self.admin = admin
+        self.unified_msg_origin = origin
+
+    def is_admin(self) -> bool:
+        return self.admin
 
     def plain_result(self, text: str) -> FakeResult:
         return FakeResult("plain", text)
@@ -90,6 +136,10 @@ async def _collect(
     plugin, event, action: str = "", query: str = ""
 ) -> list[FakeResult]:
     return [item async for item in plugin.sky(event, action, query)]
+
+
+async def _collect_command(handler, event) -> list[FakeResult]:
+    return [item async for item in handler(event)]
 
 
 @pytest.fixture(scope="module")
@@ -149,7 +199,7 @@ def test_metadata_and_config_are_minimal():
     # 覆盖安装兼容：名称、目录和配置键保持不变。
     assert metadata["name"] == "astrbot_plugin_sky_free"
     assert ROOT.name == metadata["name"]
-    assert metadata["version"] == "v0.2.5"
+    assert metadata["version"] == "v0.2.6"
     assert metadata["display_name"] == "光遇小助手"
     assert metadata["author"] == "墨墨"
     assert metadata["astrbot_version"] == ">=4.29.3,<5"
@@ -185,7 +235,7 @@ def test_plugin_logging_uses_astrbot_logger():
 def test_catalog_is_complete_conflict_free_and_source_neutral(sky_api):
     from astrbot_plugin_sky_free import api
 
-    assert api.VERSION == "v0.2.5"
+    assert api.VERSION == "v0.2.6"
     assert len(api.ENDPOINTS) == 14
     ids = [endpoint.id for endpoint in api.ENDPOINTS]
     assert len(ids) == len(set(ids))
@@ -1758,3 +1808,511 @@ def test_readme_documents_all_endpoint_aliases(sky_api):
         assert f"ID：`{endpoint.id}`" in line
         for alias in endpoint.aliases:
             assert f"`{alias}`" in line, (endpoint.title, alias)
+
+
+class _FakePushAPI:
+    def __init__(self):
+        self.daily_text = "🕯 光遇每日任务 · 12月24日\n1. 今日任务"
+        self.daily_error = None
+        self.shard_info = None
+        self.shard_error = None
+        self.announcement = None
+        self.announcement_error = None
+        self.calls = {"daily": 0, "shard": 0, "announcement": 0}
+
+    async def daily_text_for_push(self):
+        self.calls["daily"] += 1
+        if self.daily_error is not None:
+            raise self.daily_error
+        return self.daily_text
+
+    async def shard_push_info(self):
+        self.calls["shard"] += 1
+        if self.shard_error is not None:
+            raise self.shard_error
+        return self.shard_info
+
+    async def live_announcement(self):
+        self.calls["announcement"] += 1
+        if self.announcement_error is not None:
+            raise self.announcement_error
+        return self.announcement
+
+
+class _FakePushStore:
+    def __init__(self):
+        self.state = {}
+
+    async def load(self):
+        return json.loads(json.dumps(self.state))
+
+    async def save(self, state):
+        self.state = json.loads(json.dumps(state))
+
+
+def _make_push_service(fake_api, store, sent):
+    from astrbot_plugin_sky_free import push
+
+    async def send_text(origin, text):
+        sent.append((origin, text))
+        return True
+
+    return push.PushService(
+        fake_api,
+        send_text=send_text,
+        load_state=store.load,
+        save_state=store.save,
+        clock=lambda: datetime(2030, 1, 1, 12, 0, tzinfo=push.BJT),
+    )
+
+
+def test_push_daily_retry_window_and_persistence(sky_api):
+    from astrbot_plugin_sky_free import api, daily
+
+    fake = _FakePushAPI()
+    store = _FakePushStore()
+    sent: list[tuple[str, str]] = []
+    service = _make_push_service(fake, store, sent)
+    now = datetime(2026, 12, 24, 8, 0, tzinfo=daily.BJT)
+    fake.daily_error = api.SkyError("今日任务文字尚未更新")
+
+    async def scenario():
+        await service.set_subscription("group:1", "daily", True)
+        await service.tick(now)
+        assert sent == []
+        assert fake.calls["daily"] == 1
+        fake.daily_error = None
+        await service.tick(now.replace(minute=1))
+        assert len(sent) == 1
+        assert sent[0] == ("group:1", fake.daily_text)
+        await service.tick(now.replace(minute=2))
+        assert len(sent) == 1
+        await service.tick(now.replace(minute=31))
+        assert len(sent) == 1
+
+    asyncio.run(scenario())
+    assert store.state["done"]["group:1"]["daily"] == "2026-12-24"
+
+    sent.clear()
+    service2 = _make_push_service(fake, store, sent)
+
+    async def reload_and_repeat():
+        await service2.start()
+        await service2.stop()
+        await service2.tick(now)
+
+    asyncio.run(reload_and_repeat())
+    assert sent == []
+
+
+def test_push_grandma_and_sacrifice_schedule(sky_api):
+    from astrbot_plugin_sky_free import daily
+
+    fake = _FakePushAPI()
+    store = _FakePushStore()
+    sent: list[tuple[str, str]] = []
+    service = _make_push_service(fake, store, sent)
+
+    async def scenario():
+        await service.set_subscription("group:1", "grandma", True)
+        await service.set_subscription("group:2", "sacrifice", True)
+        await service.tick(datetime(2026, 12, 24, 7, 50, tzinfo=daily.BJT))
+        assert len(sent) == 1
+        assert "10分钟后（08:00）" in sent[0][1]
+        await service.tick(datetime(2026, 12, 24, 7, 51, tzinfo=daily.BJT))
+        assert len(sent) == 1
+        await service.tick(datetime(2026, 12, 24, 21, 50, tzinfo=daily.BJT))
+        assert len(sent) == 2
+        assert "10分钟后（22:00）" in sent[1][1]
+        await service.tick(datetime(2027, 1, 1, 23, 50, tzinfo=daily.BJT))
+        assert len(sent) == 2
+        await service.tick(datetime(2027, 1, 2, 23, 50, tzinfo=daily.BJT))
+        assert len(sent) == 3
+        assert "周六" not in sent[2][1] and "周日 00:00" in sent[2][1]
+        await service.tick(datetime(2027, 1, 3, 0, 0, tzinfo=daily.BJT))
+        assert len(sent) == 4
+        assert "已刷新" in sent[3][1]
+
+    asyncio.run(scenario())
+
+
+def test_push_shard_daily_and_early_reminders(sky_api):
+    from astrbot_plugin_sky_free import api, daily
+
+    fake = _FakePushAPI()
+    fake.shard_info = api.ShardPushInfo(
+        has_event=True,
+        text="🪨 光遇红石\n落石时间：07:08-08:00、13:08-14:00",
+        times=("07:08", "13:08"),
+    )
+    store = _FakePushStore()
+    sent: list[tuple[str, str]] = []
+    service = _make_push_service(fake, store, sent)
+
+    async def scenario():
+        await service.set_subscription("group:1", "shard", True)
+        await service.tick(datetime(2027, 1, 1, 5, 59, tzinfo=daily.BJT))
+        assert sent == []
+        await service.tick(datetime(2027, 1, 1, 6, 0, tzinfo=daily.BJT))
+        assert len(sent) == 1
+        assert sent[0][1] == fake.shard_info.text
+        await service.tick(datetime(2027, 1, 1, 6, 0, tzinfo=daily.BJT))
+        assert len(sent) == 1
+        await service.tick(datetime(2027, 1, 1, 6, 58, tzinfo=daily.BJT))
+        assert len(sent) == 2
+        assert "07:08" in sent[1][1]
+        await service.tick(datetime(2027, 1, 1, 12, 58, tzinfo=daily.BJT))
+        assert len(sent) == 3
+        assert "13:08" in sent[2][1]
+
+    asyncio.run(scenario())
+
+    fake.shard_info = api.ShardPushInfo(has_event=False, text="")
+    sent.clear()
+    service2 = _make_push_service(fake, store, sent)
+
+    async def no_event():
+        await service2.set_subscription("group:2", "shard", True)
+        await service2.tick(datetime(2027, 1, 1, 6, 0, tzinfo=daily.BJT))
+
+    asyncio.run(no_event())
+    assert sent == []
+
+
+def test_push_announcement_baseline_and_any_content_change(sky_api):
+    from astrbot_plugin_sky_free import api, daily
+
+    fake = _FakePushAPI()
+    fake.announcement = api.AnnouncementUpdate(
+        title="标题一",
+        body="正文一",
+        fingerprint="fp1",
+        today="2027-01-01",
+        official_date="2026-12-30",
+        text="公告文本一",
+    )
+    store = _FakePushStore()
+    sent: list[tuple[str, str]] = []
+    service = _make_push_service(fake, store, sent)
+
+    async def scenario():
+        await service.set_subscription("group:1", "announcement", True)
+        await service.tick(datetime(2027, 1, 1, 12, 0, tzinfo=daily.BJT))
+        assert sent == []
+        assert store.state["announcement_seen"]["group:1"] == "fp1"
+        fake.announcement = api.AnnouncementUpdate(
+            title="标题一",
+            body="正文一变化",
+            fingerprint="fp2",
+            today="2027-01-01",
+            official_date="2026-12-30",
+            text="公告文本二",
+        )
+        await service.tick(datetime(2027, 1, 1, 12, 1, tzinfo=daily.BJT))
+        assert sent == []
+        await service.tick(datetime(2027, 1, 1, 12, 3, tzinfo=daily.BJT))
+        assert sent == [("group:1", "公告文本二")]
+        await service.tick(datetime(2027, 1, 1, 12, 5, tzinfo=daily.BJT))
+        assert len(sent) == 1
+        assert fake.calls["announcement"] == 3
+
+    asyncio.run(scenario())
+
+
+def test_push_admin_commands_are_admin_only_and_session_scoped(
+    main_module, monkeypatch
+):
+    plugin = main_module.SkyFreePlugin(context=object(), config={})
+
+    async def fake_baseline(_origin):
+        return True
+
+    monkeypatch.setattr(plugin._push, "set_announcement_baseline", fake_baseline)
+
+    async def scenario():
+        member = FakeEvent(admin=False, origin="group:1")
+        results = await _collect_command(plugin.enable_daily_push, member)
+        assert "仅 AstrBot 管理员" in results[0].value
+        assert (await plugin._push.status("group:1"))["daily"] is False
+
+        admin = FakeEvent(admin=True, origin="group:1")
+        results = await _collect_command(plugin.enable_daily_push, admin)
+        assert "开启" in results[0].value
+        assert (await plugin._push.status("group:1"))["daily"] is True
+        assert (await plugin._push.status("group:2"))["daily"] is False
+
+        results = await _collect_command(plugin.push_status, admin)
+        status_text = results[0].value
+        assert "光遇推送状态" in status_text
+        assert "每日任务推送：开启" in status_text
+        assert "老奶奶干饭提醒：关闭" in status_text
+        assert "献祭刷新提醒：关闭" in status_text
+        assert "碎石提醒：关闭" in status_text
+        assert "公告推送：关闭" in status_text
+
+        results = await _collect_command(plugin.enable_announcement_push, admin)
+        assert "开启" in results[0].value
+        results = await _collect_command(plugin.push_status, admin)
+        assert "公告推送：开启" in results[0].value
+
+        results = await _collect_command(plugin.disable_daily_push, admin)
+        assert "关闭" in results[0].value
+        assert (await plugin._push.status("group:1"))["daily"] is False
+
+        private = FakeEvent(admin=True, origin="private:1")
+        results = await _collect_command(plugin.enable_grandma_push, private)
+        assert "开启" in results[0].value
+        assert (await plugin._push.status("private:1"))["grandma"] is True
+        assert (await plugin._push.status("group:1"))["grandma"] is False
+
+    asyncio.run(scenario())
+
+
+def test_announcement_dates_and_fingerprint(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    today = datetime(2027, 1, 1, 12, 0, tzinfo=api.BJT)
+    assert api.parse_notice_date(
+        "12月30日版本更新公告", today
+    ) == datetime(2026, 12, 30, tzinfo=api.BJT).date()
+    assert api.parse_notice_date(
+        "1月9日版本更新公告", today
+    ) == datetime(2027, 1, 9, tzinfo=api.BJT).date()
+    assert api.parse_notice_date(
+        "2026年12月30日版本更新公告", today
+    ) == datetime(2026, 12, 30, tzinfo=api.BJT).date()
+
+    first = {"Title": "12月30日版本更新公告", "NeteaseMessage": "正文"}
+    second = {"Title": "12月30日版本更新公告", "NeteaseMessage": "正文变化"}
+    title_changed = {"Title": "12月31日版本更新公告", "NeteaseMessage": "正文"}
+    assert api.notice_fingerprint(first) != api.notice_fingerprint(second)
+    assert api.notice_fingerprint(first) != api.notice_fingerprint(title_changed)
+
+    text = api.render_notice(
+        first,
+        "正式服",
+        today="2027-01-01",
+        official_date="2026-12-30",
+    )
+    assert "今日日期：2027-01-01" in text
+    assert "官方公告日期：2026-12-30" in text
+
+    client = api.SkyAPI("", cache_ttl=0)
+
+    async def fake_version(_today):
+        return api.parse_notice_date("12月29日", _today)
+
+    monkeypatch.setattr(client, "_version_notice_date", fake_version)
+    current, official = asyncio.run(
+        client.announcement_dates(
+            {"Title": "版本更新", "NeteaseMessage": "正文"}, today
+        )
+    )
+    assert current == "2027-01-01"
+    assert official == "2026-12-29"
+
+
+def test_announcement_query_shows_both_dates(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    monkeypatch.setattr(
+        api, "now_bjt", lambda: datetime(2027, 1, 1, 12, 0, tzinfo=api.BJT)
+    )
+    client = api.SkyAPI("", cache_ttl=0)
+
+    async def fake_notice(channel="live"):
+        assert channel == "live"
+        return {
+            "Title": "12月30日版本更新公告",
+            "NeteaseMessage": "正文",
+        }
+
+    monkeypatch.setattr(client, "fetch_notice", fake_notice)
+    result = asyncio.run(
+        client.call(api.resolve_endpoint("公告"))
+    )
+    assert "今日日期：2027-01-01" in result.text
+    assert "官方公告日期：2026-12-30" in result.text
+
+
+def test_cache_key_includes_query_argument(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=60)
+    calls: list[tuple[str, str]] = []
+
+    async def fake_call(endpoint, arg):
+        calls.append((endpoint.id, arg))
+        return api.APIResult(text=arg)
+
+    monkeypatch.setattr(client, "_call_endpoint", fake_call)
+    xjr = api.resolve_endpoint("小金人")
+    assert asyncio.run(client.call(xjr, "晨岛")).text == "晨岛"
+    assert asyncio.run(client.call(xjr, "云野")).text == "云野"
+    gycs = api.resolve_endpoint("光翼查询")
+    assert asyncio.run(client.call(gycs, "id-one")).text == "id-one"
+    assert asyncio.run(client.call(gycs, "id-two")).text == "id-two"
+    assert len(calls) == 4
+
+
+def test_qmkjcm_text_preserves_newlines_and_avoids_repr(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=0)
+    payload = {
+        "code": 200,
+        "date": api.today_bjt(),
+        "status": "normal",
+        "text": "晨岛：蜡烛\n云野：蜡烛",
+        "image": None,
+    }
+
+    async def fake_json(url, *, params=None, headers=None):
+        return payload
+
+    monkeypatch.setattr(client, "_request_json", fake_json)
+    endpoint = api.resolve_endpoint("每日代币")
+    result = asyncio.run(client.call(endpoint))
+    assert "晨岛：蜡烛\n云野：蜡烛" in result.text
+    assert "['" not in result.text
+
+    payload["text"] = ["第一行", "第二行"]
+    result = asyncio.run(client.call(endpoint))
+    assert "第一行" in result.text and "第二行" in result.text
+    assert "['" not in result.text
+
+
+def test_invalid_spirit_dates_do_not_crash_parsing(sky_api):
+    from astrbot_plugin_sky_free import daily
+
+    announced = datetime(2026, 1, 10, 12, 0, tzinfo=daily.BJT)
+    assert daily.parse_spirit_window("复刻先祖 2月29日~3月2日", announced) is None
+    assert daily.parse_spirit_window("复刻先祖 2月30日~3月2日", announced) is None
+    assert daily._beijing(10**30) is None
+    assert daily._safe_datetime(2026, 2, 29, 6, 0) is None
+
+
+def test_parse_shard_times_prefers_ranges(sky_api):
+    from astrbot_plugin_sky_free import daily
+
+    text = "落石时间：07:08-08:00、13:08~14:00、19:08至20:00"
+    assert daily.parse_shard_times(text) == ["07:08", "13:08", "19:08"]
+    assert daily.parse_shard_times("落石时间：7:08、25:00") == ["07:08"]
+    assert daily.parse_shard_times("今日无落石") == []
+
+
+def test_timeout_and_keyless_error_messages(sky_api):
+    from astrbot_plugin_sky_free import api
+
+    assert asyncio.TimeoutError in api._TIMEOUT_EXCEPTIONS
+
+    client = api.SkyAPI("", cache_ttl=0)
+    with pytest.raises(api.SkyError) as keyless:
+        client._raise_api_error({"code": 403}, keyed=False)
+    assert "t1qq_key" not in str(keyless.value)
+    with pytest.raises(api.SkyError) as missing:
+        client._raise_api_error({})
+    assert "code None" not in str(missing.value)
+
+
+def test_spirit_image_budget_stops_fetching(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=0)
+    calls: list[str] = []
+
+    async def fake_fetch(url, **kwargs):
+        calls.append(url)
+        raise api.SkyError("fail")
+
+    monkeypatch.setattr(client, "_fetch_image", fake_fetch)
+    result = asyncio.run(
+        client._fetch_spirit_images(
+            ["https://example.invalid/a.jpg"], budget_seconds=0
+        )
+    )
+    assert result == []
+    assert calls == []
+
+
+def test_push_announcement_explicit_baseline_prevents_immediate_push(sky_api):
+    from astrbot_plugin_sky_free import api, daily
+
+    fake = _FakePushAPI()
+    fake.announcement = api.AnnouncementUpdate(
+        title="标题",
+        body="正文",
+        fingerprint="base",
+        today="2027-01-01",
+        official_date="2026-12-30",
+        text="公告文本",
+    )
+    store = _FakePushStore()
+    sent: list[tuple[str, str]] = []
+    service = _make_push_service(fake, store, sent)
+
+    async def scenario():
+        await service.set_subscription("group:1", "announcement", True)
+        assert await service.set_announcement_baseline("group:1") is True
+        assert store.state["announcement_seen"]["group:1"] == "base"
+        await service.tick(datetime(2027, 1, 1, 12, 0, tzinfo=daily.BJT))
+        assert sent == []
+
+    asyncio.run(scenario())
+
+
+def test_readme_documents_push_commands(sky_api):
+    from astrbot_plugin_sky_free import api
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    help_text = api.help_text()
+    commands = (
+        "/开启每日任务推送",
+        "/关闭每日任务推送",
+        "/开启老奶奶干饭提醒",
+        "/关闭老奶奶干饭提醒",
+        "/开启献祭刷新提醒",
+        "/关闭献祭刷新提醒",
+        "/开启碎石提醒",
+        "/关闭碎石提醒",
+        "/开启公告推送",
+        "/关闭公告推送",
+        "/光遇推送状态",
+    )
+    for command in commands:
+        assert command in readme, command
+        assert command in help_text, command
+
+
+def test_plugin_initialize_and_terminate(main_module):
+    plugin = main_module.SkyFreePlugin(context=object(), config={})
+
+    async def scenario():
+        await plugin.initialize()
+        await plugin.terminate()
+
+    asyncio.run(scenario())
+
+
+def test_request_timeout_is_converted_to_user_message(sky_api, monkeypatch):
+    from astrbot_plugin_sky_free import api
+
+    client = api.SkyAPI("", cache_ttl=0)
+
+    class TimeoutContext:
+        async def __aenter__(self):
+            raise asyncio.TimeoutError()  # noqa: UP041 - 模拟 Python 3.10 超时异常
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    class FakeSession:
+        def get(self, *args, **kwargs):
+            return TimeoutContext()
+
+    monkeypatch.setattr(client, "_get_session", lambda: FakeSession())
+    with pytest.raises(api.SkyError) as excinfo:
+        asyncio.run(
+            client._request_raw("https://example.invalid", limit=100)
+        )
+    assert "请求超时" in str(excinfo.value)
